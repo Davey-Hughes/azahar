@@ -3,10 +3,12 @@
 // Refer to the LICENSE.txt file included.
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <codecvt>
 #include <thread>
 #include <dlfcn.h>
+#include <sys/system_properties.h>
 
 #include <android/api-level.h>
 #include <android/native_window_jni.h>
@@ -234,11 +236,82 @@ static void WaitForEmulationSurfaces(std::unique_lock<std::recursive_mutex>& sur
     surface_cv.wait(surface_lock, [] { return s_surface != nullptr; });
 }
 
+// PoC only: an app process doesn't inherit adb's environment, so the AZAHAR_* toggles are read
+// from system properties instead: `adb shell setprop debug.azahar_uber_first front` sets
+// AZAHAR_UBER_FIRST=front. An empty property clears the variable.
+static std::string GetPocProperty(const std::string& prop) {
+    std::string value;
+    if (const prop_info* info = __system_property_find(prop.c_str())) {
+        __system_property_read_callback(
+            info,
+            [](void* out, const char*, const char* v, uint32_t) {
+                *static_cast<std::string*>(out) = v;
+            },
+            &value);
+    }
+    return value;
+}
+
+static void ImportPocTogglesFromProperties() {
+    static constexpr std::array names{
+        "AZAHAR_PIPELINE_WORKERS",
+        "AZAHAR_UBER_FIRST",
+        "AZAHAR_SLOW_FRAME_MS",
+        "AZAHAR_UBERSHADER_FORCE",
+        "AZAHAR_UBERSHADER_SMALL_DRAWS",
+        "AZAHAR_GPU_DRAW_TIMING",
+        "AZAHAR_OLD_FILL_GUARD",
+        "AZAHAR_UBER_GPL",
+        "AZAHAR_PIPELINE_STATS",
+        "AZAHAR_IR3_SHADER_DEBUG",
+        "AZAHAR_SPEC_GPL",
+        "AZAHAR_BUILD_ON_WAIT",
+        "AZAHAR_CHAIN_BUILD",
+        "AZAHAR_SHORT_FIRST",
+        "AZAHAR_WORKER_NICE",
+        "AZAHAR_VS_SPECIALIZE_BOOLS",
+        "AZAHAR_SKIP_UNREADY_FALLBACK",
+        "AZAHAR_GPL_PARK",
+        "AZAHAR_PREWARM_RGB565",
+        "AZAHAR_FS_LIGHT_LOOP",
+        "AZAHAR_FS_LIGHT_LOOP_MIN",
+        "AZAHAR_FS_HW_SCISSOR",
+        "AZAHAR_FS_FOG_UNIFORM",
+        "AZAHAR_FS_COMBINER_BUFFER_UNIFORM",
+        "AZAHAR_FS_TEV_NORMALIZE",
+        // Read when System::Init() builds the MemorySystem, which follows this import.
+        "AZAHAR_FASTMEM",
+        "AZAHAR_VERTEX_THREADS",
+        "AZAHAR_VERTEX_THREADS_MIN",
+        "AZAHAR_VERTEX_THREADS_CHECK",
+        "AZAHAR_VERTEX_THREADS_NICE",
+        "AZAHAR_VERTEX_THREADS_SPIN_US",
+    };
+    for (const char* name : names) {
+        const std::string prop = "debug." + Common::ToLower(name);
+        const std::string value = GetPocProperty(prop);
+        if (value.empty()) {
+            unsetenv(name);
+        } else {
+            setenv(name, value.c_str(), 1);
+            LOG_INFO(Frontend, "PoC toggle from {}: {}={}", prop, name, value);
+        }
+    }
+    // Mesa's ir3 compiler (Turnip) reads IR3_SHADER_DEBUG when the driver creates its compiler,
+    // which happens after this, at Vulkan device creation.
+    if (const char* ir3 = std::getenv("AZAHAR_IR3_SHADER_DEBUG")) {
+        setenv("IR3_SHADER_DEBUG", ir3, 1);
+    } else {
+        unsetenv("IR3_SHADER_DEBUG");
+    }
+}
+
 static Core::System::ResultStatus RunCitra(const std::string& filepath) {
     // Citra core only supports a single running instance
     std::scoped_lock lock(running_mutex);
 
     LOG_INFO(Frontend, "Azahar starting...");
+    ImportPocTogglesFromProperties();
 
     MicroProfileOnThreadCreate("EmuThread");
 
@@ -367,6 +440,15 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
 
     window->MakeCurrent();
 
+    // PoC only: `adb shell setprop debug.azahar_movie_play <path>` replays a movie from boot, the
+    // way the Qt frontend's -p does (GMainWindow::BootGame()). The path must be readable by the
+    // app, e.g. its private files dir.
+    const std::string movie_play = GetPocProperty("debug.azahar_movie_play");
+    if (!movie_play.empty()) {
+        LOG_INFO(Frontend, "PoC movie playback: {}", movie_play);
+        system.Movie().PrepareForPlayback(movie_play);
+    }
+
     const Core::System::ResultStatus load_result{
         system.Load(*window, filepath, secondary_window.get())};
 
@@ -375,6 +457,10 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
 
     if (load_result != Core::System::ResultStatus::Success) {
         return load_result;
+    }
+
+    if (!movie_play.empty()) {
+        system.Movie().StartPlayback(movie_play);
     }
 
     stop_run = false;

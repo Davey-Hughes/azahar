@@ -160,6 +160,23 @@ void RasterizerAccelerated::SyncDrawUniforms() {
     const bool prev_flipped = std::exchange(vs_data.flip_viewport, is_flipped);
     vs_data_dirty |= is_flipped != prev_flipped;
 
+    // Uniforms for SPIR-V shader keys without fog and TEV buffer settings
+    // (Pica::Shader::FSConfig::MakeRuntimeStateKey()). They come from GPUREG_TEXENV_UPDATE_BUFFER,
+    // which no dirty check covers, so they're compared every draw like the flip bit.
+    const auto& texturing = regs.texturing;
+    if (Pica::Shader::FSFogUniformEnabled()) {
+        const int fog_flags =
+            (texturing.fog_mode == Pica::TexturingRegs::FogMode::Fog ? 1 : 0) |
+            (texturing.fog_flip != 0 ? 2 : 0);
+        fs_data_dirty |= std::exchange(fs_data.fog_flags, fog_flags) != fog_flags;
+    }
+    if (Pica::Shader::FSCombinerBufferUniformEnabled()) {
+        const auto& buffer_input = texturing.tev_combiner_buffer_input;
+        const int updates =
+            static_cast<int>(buffer_input.update_mask_rgb | buffer_input.update_mask_a << 4);
+        fs_data_dirty |= std::exchange(fs_data.combiner_buffer_input, updates) != updates;
+    }
+
     // Sync clip plane uniforms
     if (dirty.CheckClipping()) {
         const auto raw_clip_coef = regs.rasterizer.GetClipCoef();
@@ -277,6 +294,46 @@ void RasterizerAccelerated::SyncDrawUniforms() {
 
     // We have synched all uniforms, reset dirty state.
     pica.dirty_regs.Reset();
+}
+
+void RasterizerAccelerated::SyncLightLoopInfo() {
+    const auto& lighting = regs.lighting;
+    std::array<std::array<s32, 3>, 8> info{};
+    if (!lighting.disable) {
+        const u32 count = lighting.max_light_index + 1;
+        const auto lut_offset = [&](Pica::LightingRegs::LightingSampler sampler, u32 num) {
+            const u32 index = static_cast<u32>(sampler) + num;
+            return fs_data.lighting_lut_offset[index / 4][index % 4];
+        };
+        for (u32 k = 0; k < count; ++k) {
+            const u32 num = lighting.light_enable.GetNum(k);
+            const auto& light = lighting.light[num];
+            u32 flags = num;
+            flags |= (light.config.directional != 0 ? 1u : 0u) << 3;
+            flags |= (light.config.two_sided_diffuse != 0 ? 1u : 0u) << 4;
+            flags |= (!lighting.IsDistAttenDisabled(num) ? 1u : 0u) << 5;
+            flags |= (!lighting.IsSpotAttenDisabled(num) ? 1u : 0u) << 6;
+            flags |= (light.config.geometric_factor_0 != 0 ? 1u : 0u) << 7;
+            flags |= (light.config.geometric_factor_1 != 0 ? 1u : 0u) << 8;
+            flags |= (!lighting.IsShadowDisabled(num) ? 1u : 0u) << 9;
+            if (k == 0) {
+                flags |= count << 16;
+            }
+            info[k] = {static_cast<s32>(flags),
+                       lut_offset(Pica::LightingRegs::LightingSampler::SpotlightAttenuation, num),
+                       lut_offset(Pica::LightingRegs::LightingSampler::DistanceAttenuation, num)};
+        }
+    }
+    for (u32 k = 0; k < 8; ++k) {
+        auto& src = fs_data.light_src[k];
+        if (src.loop_info != info[k][0] || src.loop_spot_lut_offset != info[k][1] ||
+            src.loop_dist_lut_offset != info[k][2]) {
+            src.loop_info = info[k][0];
+            src.loop_spot_lut_offset = info[k][1];
+            src.loop_dist_lut_offset = info[k][2];
+            fs_data_dirty = true;
+        }
+    }
 }
 
 } // namespace VideoCore

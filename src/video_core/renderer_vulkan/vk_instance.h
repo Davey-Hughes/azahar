@@ -141,6 +141,13 @@ public:
         return extended_dynamic_state;
     }
 
+    /// Returns true when blend equation and color write mask are dynamic
+    /// (VK_EXT_extended_dynamic_state3).
+    /// Only enabled together with Settings::values.use_ubershaders.
+    bool IsExtendedDynamicState3Supported() const {
+        return extended_dynamic_state3;
+    }
+
     /// Returns true when VK_EXT_custom_border_color is supported
     bool IsCustomBorderColorSupported() const {
         return custom_border_color;
@@ -169,6 +176,23 @@ public:
     /// Returns true when VK_EXT_pipeline_creation_cache_control is supported
     bool IsPipelineCreationCacheControlSupported() const {
         return pipeline_creation_cache_control;
+    }
+
+    /// PoC (AZAHAR_UBER_GPL=1): build ubershader pipelines from a shared fragment library and a
+    /// per-pipeline vertex library with VK_EXT_graphics_pipeline_library fast linking.
+    bool IsPocUberGplEnabled() const {
+        return poc_uber_gpl;
+    }
+
+    /// PoC (AZAHAR_SPEC_GPL=1, needs AZAHAR_UBER_GPL=1): specialized pipelines use the same
+    /// shared vertex and fragment libraries.
+    bool IsPocSpecGplEnabled() const {
+        return poc_spec_gpl;
+    }
+
+    /// PoC (AZAHAR_PIPELINE_STATS=1): capture and log per-stage pipeline statistics.
+    bool IsPocPipelineStatsEnabled() const {
+        return poc_pipeline_stats;
     }
 
     /// Returns true when VK_EXT_shader_stencil_export is supported
@@ -338,6 +362,7 @@ protected:
     u32 min_vertex_stride_alignment{1};
     bool timeline_semaphores{};
     bool extended_dynamic_state{};
+    bool extended_dynamic_state3{};
     bool custom_border_color{};
     bool index_type_uint8{};
     bool null_descriptor{};
@@ -346,6 +371,9 @@ protected:
     bool create_renderpass2{};
     bool depth_stencil_resolve{};
     bool pipeline_creation_cache_control{};
+    bool poc_uber_gpl{};
+    bool poc_spec_gpl{};
+    bool poc_pipeline_stats{};
     bool fragment_shader_barycentric{};
     bool shader_stencil_export{};
     bool external_memory_host{};

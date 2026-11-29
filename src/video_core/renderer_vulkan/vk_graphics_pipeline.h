@@ -4,6 +4,15 @@
 
 #pragma once
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
 #include "common/hash.h"
 #include "common/thread_worker.h"
 #include "video_core/pica/regs_pipeline.h"
@@ -30,12 +39,33 @@ public:
     }
 
     void MarkDone(bool done = true) noexcept {
+        std::vector<std::function<void()>> callbacks;
+        {
+            std::scoped_lock lock{mutex};
+            is_done = done;
+            condvar.notify_all();
+            if (done) {
+                callbacks.swap(poc_on_done);
+            }
+        }
+        for (const auto& callback : callbacks) {
+            callback();
+        }
+    }
+
+    // PoC (AZAHAR_CHAIN_BUILD=1): runs callback once, on the thread that calls MarkDone().
+    // Returns false without keeping it when the handle is already done.
+    bool PocOnDone(std::function<void()> callback) {
         std::scoped_lock lock{mutex};
-        is_done = done;
-        condvar.notify_all();
+        if (is_done.load(std::memory_order::relaxed)) {
+            return false;
+        }
+        poc_on_done.push_back(std::move(callback));
+        return true;
     }
 
 private:
+    std::vector<std::function<void()>> poc_on_done;
     std::condition_variable condvar;
     std::mutex mutex;
     std::atomic_bool is_done{false};
@@ -247,7 +277,7 @@ struct StaticPipelineInfo {
     [[nodiscard]] u64 OptimizedHash(const Instance& instance) const;
 
     static consteval u64 StructHash() {
-        constexpr u64 STRUCT_VERSION = 0;
+        constexpr u64 STRUCT_VERSION = 2;
 
         using T = StaticPipelineInfo;
         return Common::HashCombine(
@@ -300,6 +330,10 @@ struct PipelineInfo : Common::HashableStruct<StaticPipelineInfo> {
     [[nodiscard]] u16 GetFinalColorWriteMask(const Instance& instance);
 };
 
+/// Converts PICA blend state to Vulkan, applying the min/max emulation override: when min/max is
+/// emulated in the fragment shader, the fixed-function blend must pass the fragment through.
+[[nodiscard]] vk::ColorBlendEquationEXT MakeBlendEquation(const BlendingState& blending);
+
 struct Shader : public Common::AsyncHandle {
     explicit Shader(const Instance& instance);
     explicit Shader(const Instance& instance, vk::ShaderStageFlagBits stage, std::string code);
@@ -314,6 +348,21 @@ struct Shader : public Common::AsyncHandle {
     std::string program;
 };
 
+// PoC (AZAHAR_PREWARM_RGB565=1), see vk_graphics_pipeline.cpp.
+bool PocPrewarmRgb565Enabled();
+
+// PoC (AZAHAR_CHAIN_BUILD=1|short): a pipeline whose shaders are still compiling queues its build
+// from the thread that finishes the last shader, instead of when a later draw asks for it again.
+// short chains only builds that are short by then (GraphicsPipeline::PocIsShortBuild()).
+// 0 = off, 1 = every build, 2 = short builds.
+int PocChainBuildMode();
+bool PocChainBuildEnabled();
+
+// PoC (AZAHAR_SHORT_FIRST=1|own): a specialized pipeline whose vertex library is already built
+// only needs its fragment library and a link. 1 queues it ahead of other work on its worker,
+// own gives such builds one worker of their own. 0 = off.
+int PocShortFirstMode();
+
 class GraphicsPipeline : public Common::AsyncHandle {
 public:
     explicit GraphicsPipeline(const Instance& instance, RenderManager& renderpass_cache,
@@ -326,11 +375,96 @@ public:
 
     bool Build(bool fail_on_compile_required = false);
 
+    // PoC: queue this pipeline's build ahead of other work on its worker.
+    void SetPriority(bool priority_) noexcept {
+        priority = priority_;
+    }
+
+    // PoC: build timing log. Marks ubershader pipelines in the "PoC pipeline built" line.
+    void SetPocUber(bool uber) noexcept {
+        poc_uber = uber;
+    }
+
+    // PoC GPL: Build() only creates the shared fragment library (startup prewarm).
+    void SetPocFragmentOnly(bool fragment_only) noexcept {
+        poc_fragment_only = fragment_only;
+    }
+
+    // PoC (AZAHAR_SHORT_FIRST=own): the worker for short builds. Null = use the queue front.
+    void SetPocShortWorker(Common::ThreadWorker* short_worker) noexcept {
+        poc_short_worker = short_worker;
+    }
+
+    // PoC: what a draw that handed off to the CPU vertex path was waiting for.
+    enum class PocWaitState : u8 { VsPending, FsPending, GsPending, Queued, Building, Count };
+    PocWaitState PocNoteHandoff() noexcept;
+    // What this pipeline is waiting for now. Call from the thread that calls TryBuild().
+    PocWaitState PocCurrentWaitState() noexcept;
+
+    // PoC GPL: destroys every shared vertex and fragment library and empties the map.
+    static void PocDestroyLibraries(vk::Device device);
+
     [[nodiscard]] vk::Pipeline Handle() const noexcept {
         return *pipeline;
     }
 
 private:
+    using PocClock = std::chrono::steady_clock;
+    void PocLogBuild(PocClock::time_point start, PocClock::time_point end, bool fast) const;
+    void PocLogStats() const;
+    void PocBuildIfUnclaimed();
+    void PocRunBuildTask();
+    void PocQueueWhenShadersDone();
+    void PocQueueBuild();
+    bool PocIsShortBuild();
+    u64 PocVertexLibraryKey() const;
+
+    // PoC GPL: vertex and fragment libraries, each shared across pipelines and threads by key.
+    struct PocLibrary {
+        std::mutex mutex;
+        vk::Pipeline pipeline{};
+        // Set once `pipeline` holds the library; readable without `mutex`.
+        std::atomic<bool> built{};
+        // AZAHAR_GPL_PARK=1: pipelines whose worker found `mutex` held by another thread.
+        // PocUnlockLibrary() re-queues them.
+        std::mutex waiters_mutex;
+        std::vector<GraphicsPipeline*> waiters;
+    };
+    struct PocLibraryMap {
+        std::mutex mutex;
+        std::unordered_map<u64, std::unique_ptr<PocLibrary>> libraries;
+    };
+    static PocLibraryMap& PocLibraries();
+    static PocLibrary& PocGetLibrary(u64 key);
+    enum class PocLock : u8 { Acquired, Busy, Parked };
+    PocLock PocLockLibrary(PocLibrary& library, bool try_only);
+    static void PocUnlockLibrary(PocLibrary& library);
+    void PocRequeue();
+    // Times this pipeline's build parked on a busy library.
+    std::atomic<u32> poc_parks{};
+    // Fragment library (get or build), vertex library, link; ms. Zero when not built with GPL.
+    std::array<double, 3> poc_gpl_ms{};
+
+    PocClock::time_point poc_created{PocClock::now()};
+    PocClock::time_point poc_queued{};
+    std::atomic<bool> poc_started{};
+    // Set by whichever thread builds the queued pipeline: its worker or the thread waiting for it.
+    std::atomic<bool> poc_build_claimed{};
+    // 0 = not waited on, 1 = built by the waiting thread, 2 = moved to the front of the queue.
+    // Written only by the thread that calls TryBuild(); read when logging the build.
+    std::atomic<int> poc_wait_mode{};
+    std::atomic<u32> poc_handoffs{};
+    bool poc_uber{};
+    bool poc_fragment_only{};
+    std::atomic<bool> poc_chained{};
+    // AZAHAR_CHAIN_BUILD=short: set by the thread that finished the shaders when it left the build
+    // unqueued; TryBuild() clears it together with is_pending.
+    std::atomic<bool> poc_chain_declined{};
+    // Set by TryBuild(true) when it returns to a caller that blocks on a pending pipeline.
+    std::atomic<bool> poc_wait_requested{};
+    std::atomic<bool> poc_short{};
+    Common::ThreadWorker* poc_short_worker{};
+
     const Instance& instance;
     RenderManager& renderpass_cache;
     Common::ThreadWorker* worker;
@@ -342,6 +476,7 @@ private:
     PipelineInfo info;
     std::array<Shader*, 3> stages;
     bool is_pending{};
+    bool priority{};
 };
 
 } // namespace Vulkan

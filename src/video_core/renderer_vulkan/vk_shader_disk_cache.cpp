@@ -2,6 +2,11 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <cctype>
+#include <cstdlib>
+#include <fstream>
+#include <string_view>
+
 #include "common/common_paths.h"
 #include "common/file_util.h"
 #include "common/scm_rev.h"
@@ -94,7 +99,21 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
         dst.size = src.size;
     }
 
-    const auto config_hash = config.Hash();
+    // PoC (AZAHAR_VS_SPECIALIZE_BOOLS=1): every PICA jump/call/if condition on a bool uniform
+    // reads uniforms.b, which is fixed for a draw. Key the shader on it and bake it in, so the
+    // driver can drop the branches (and most of the jump dispatcher) a draw never takes. This
+    // runs for every accelerated draw, so a change of b selects another variant.
+    static const bool specialize_bools = [] {
+        const char* const env = std::getenv("AZAHAR_VS_SPECIALIZE_BOOLS");
+        return env && std::string_view{env} == "1";
+    }();
+    u32 bools = 0;
+    for (u32 i = 0; i < setup.uniforms.b.size(); i++) {
+        bools |= u32{setup.uniforms.b[i]} << i;
+    }
+    const u64 config_hash = specialize_bools
+                                ? Common::HashCombine(config.Hash(), u64{bools} | (u64{1} << 32))
+                                : config.Hash();
 
     const auto [iter_config, new_config] = programmable_vertex_map.try_emplace(config_hash);
     if (new_config) {
@@ -103,8 +122,24 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
 
         ExtraVSConfig extra_config = parent.CalcExtraConfig(config);
 
-        auto program =
-            Common::HashableString(GLSL::GenerateVertexShader(setup, config, extra_config));
+        std::string glsl = GLSL::GenerateVertexShader(setup, config, extra_config);
+        if (specialize_bools) {
+            // Replace each read of the bool uniform (not the block member declaration "uint b;").
+            static constexpr std::string_view read = "uniforms.b";
+            const std::string value = fmt::format("{}u", bools);
+            for (std::size_t pos = glsl.find(read); pos != std::string::npos;
+                 pos = glsl.find(read, pos)) {
+                const std::size_t end = pos + read.size();
+                if (end < glsl.size() && (std::isalnum(static_cast<unsigned char>(glsl[end])) ||
+                                          glsl[end] == '_')) {
+                    pos = end;
+                    continue;
+                }
+                glsl.replace(pos, read.size(), value);
+                pos += value.size();
+            }
+        }
+        auto program = Common::HashableString(std::move(glsl));
 
         if (program.empty()) {
             LOG_ERROR(Render_Vulkan, "Failed to retrieve programmable vertex shader");
@@ -121,23 +156,43 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
         if (new_program) {
             LOG_NEW_OBJECT(Render_Vulkan, "New VS SPIRV {:016X}", spirv_id);
 
+            // PoC: AZAHAR_DUMP_VS=<dir> writes each new vertex shader's GLSL there.
+            if (const char* dump_dir = std::getenv("AZAHAR_DUMP_VS")) {
+                std::ofstream{fmt::format("{}/vs_{:016x}.vert", dump_dir, spirv_id)}
+                    << program.value;
+            }
+        }
+        if (std::getenv("AZAHAR_DUMP_VS")) {
+            LOG_INFO(Render_Vulkan, "PoC VS dump: config={:016x} spirv={:016x}", config_hash,
+                     spirv_id);
+        }
+        if (new_program) {
             shader.program = std::move(program);
             const vk::Device device = parent.instance.GetDevice();
-            parent.shader_workers.QueueWork([device, &shader, this, spirv_id] {
+            const auto poc_queued = std::chrono::steady_clock::now();
+            parent.QueueVertexShaderWork([device, &shader, this, spirv_id, poc_queued] {
+                ApplyCompileWorkerNice();
+                using Ms = std::chrono::duration<double, std::milli>;
+                const auto start = std::chrono::steady_clock::now();
                 auto spirv = CompileGLSL(shader.program, vk::ShaderStageFlagBits::eVertex);
+                const auto glsl_done = std::chrono::steady_clock::now();
                 AppendVSSPIRV(vs_cache, spirv, spirv_id);
                 shader.program.clear();
                 shader.module = CompileSPV(spirv, device);
                 shader.MarkDone();
+                LOG_INFO(Render_Vulkan,
+                         "PoC VS compiled: queued_ms={:.0f} glsl_ms={:.1f} module_ms={:.1f}",
+                         Ms(start - poc_queued).count(), Ms(glsl_done - start).count(),
+                         Ms(std::chrono::steady_clock::now() - glsl_done).count());
             });
         }
 
         AppendVSConfigProgram(vs_cache, config, setup, config_hash, spirv_id);
 
-        iter_config->second = &shader;
+        iter_config->second = {&shader, spirv_id};
     }
 
-    Shader* const shader{iter_config->second};
+    Shader* const shader{iter_config->second.shader};
     if (!shader) {
         LOG_ERROR(Render_Vulkan, "Failed to retrieve programmable vertex shader");
         return {};
@@ -149,7 +204,14 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
 std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
     const Pica::RegsInternal& regs, const Pica::Shader::UserConfig& user) {
 
-    const FSConfig fs_config{regs};
+    FSConfig fs_config{regs, parent.profile};
+    if (parent.profile.vk_use_spirv_generator && !fs_config.UsesSpirvIncompatibleConfig()) {
+        if (Pica::Shader::FSLightLoopEnabled()) {
+            fs_config.lighting.MakeLoopKey();
+        }
+        fs_config.MakeRuntimeStateKey();
+        UseAdaptiveFogKey(fs_config);
+    }
     const auto fs_config_hash = fs_config.Hash();
     const auto [it, new_shader] = fragment_shaders.try_emplace(fs_config_hash, parent.instance);
     auto& shader = it->second;
@@ -158,6 +220,7 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
         LOG_NEW_OBJECT(Render_Vulkan, "New FS config {:016X}", fs_config_hash);
 
         parent.shader_workers.QueueWork([fs_config, user, this, &shader, fs_config_hash]() {
+            ApplyCompileWorkerNice();
             std::vector<u32> spirv;
             const bool use_spirv = parent.profile.vk_use_spirv_generator;
             if (use_spirv && !fs_config.UsesSpirvIncompatibleConfig()) {
@@ -182,6 +245,34 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
     }
 
     return std::make_pair(fs_config_hash, &shader);
+}
+
+void ShaderDiskCache::UseAdaptiveFogKey(FSConfig& fs_config) {
+    using Pica::Shader::FSFogUniformMode;
+    using FogMode = Pica::TexturingRegs::FogMode;
+    const FSFogUniformMode mode = Pica::Shader::GetFSFogUniformMode();
+    if ((mode != FSFogUniformMode::PerConfig && mode != FSFogUniformMode::Seen) ||
+        fs_config.texture.fog_mode == FogMode::Gas) {
+        return;
+    }
+    // Both forms draw a fog-off config correctly. A draw with fog on takes the uniform form. A
+    // draw with fog off keeps a shader it already has: the plain one, else the uniform one. A new
+    // fog-off config gets the plain form, or in "seen" mode the uniform one once the game has used
+    // fog. A warm cache holds whichever form the cold run made, so it picks the same one again.
+    FSConfig uniform = fs_config;
+    uniform.texture.MakeUniformFogKey();
+    if (fs_config.texture.fog_mode == FogMode::Fog) {
+        fog_seen = true;
+        fs_config = uniform;
+        return;
+    }
+    if (fragment_shaders.contains(fs_config.Hash())) {
+        return;
+    }
+    if (fragment_shaders.contains(uniform.Hash()) ||
+        (mode == FSFogUniformMode::Seen && fog_seen)) {
+        fs_config = uniform;
+    }
 }
 
 std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFixedGeometryShader(
@@ -213,6 +304,7 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFixedGeometrySh
             LOG_NEW_OBJECT(Render_Vulkan, "New GS config {:016X}", gs_config_hash);
 
             parent.shader_workers.QueueWork([gs_config, this, &shader, gs_config_hash]() {
+                ApplyCompileWorkerNice();
                 ExtraFixedGSConfig extra;
                 extra.use_clip_planes = parent.profile.has_clip_planes;
                 extra.separable_shader = true;
@@ -235,13 +327,32 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFixedGeometrySh
     }
 }
 
+u64 ShaderDiskCache::PipelineKey(const StaticPipelineInfo& state) const {
+    // Vertex shader configs that differ only in program data the shader never reads share one
+    // module, so they can share pipelines too. The stored pipeline info keeps the config hash,
+    // which stays valid when the shader generator changes.
+    StaticPipelineInfo key = state;
+    u64& vs_id = key.shader_ids[ProgramType::VS];
+    if (const auto it = programmable_vertex_map.find(vs_id); it != programmable_vertex_map.end()) {
+        vs_id = it->second.id;
+    }
+    return key.OptimizedHash(parent.instance);
+}
+
 GraphicsPipeline* ShaderDiskCache::GetPipeline(const PipelineInfo& info) {
 
     u64 hash = info.Hash();
-    u64 optimized_hash = info.state.OptimizedHash(parent.instance);
+    u64 optimized_hash = PipelineKey(info.state);
 
     auto [it, new_pipeline] = graphics_pipelines.try_emplace(optimized_hash);
     if (new_pipeline) {
+        const bool uber_fs =
+            info.state.shader_ids[ProgramType::FS] == PipelineCache::UBERSHADER_FS_HASH;
+        if (uber_fs) {
+            parent.ubershader_pipeline_count.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            parent.specialized_pipeline_count.fetch_add(1, std::memory_order_relaxed);
+        }
         if (!parent.instance.UseGeometryShaders() ||
             parent.instance.IsFragmentShaderBarycentricSupported()) {
             // If we don't need geometry shaders disable
@@ -252,10 +363,18 @@ GraphicsPipeline* ShaderDiskCache::GetPipeline(const PipelineInfo& info) {
         }
         it.value() = std::make_unique<GraphicsPipeline>(
             parent.instance, parent.renderpass_cache, info, *parent.driver_pipeline_cache,
-            *parent.pipeline_layout, parent.current_shaders, &parent.pipeline_workers);
+            *parent.pipeline_layout, parent.current_shaders,
+            uber_fs ? &parent.UberPipelineWorkers() : &parent.pipeline_workers);
+        it.value()->SetPriority(uber_fs && parent.uber_first_front);
+        it.value()->SetPocUber(uber_fs);
+        it.value()->SetPocShortWorker(parent.PocShortWorkers());
     }
 
-    if (known_graphic_pipelines.emplace(hash).second) {
+    // Ubershader pipelines are transient stand-ins; their FS hash is not a cached shader, so an
+    // entry would fail to load with "Missing fragment shader" on every boot.
+    const bool is_ubershader =
+        info.state.shader_ids[ProgramType::FS] == PipelineCache::UBERSHADER_FS_HASH;
+    if (!is_ubershader && known_graphic_pipelines.emplace(hash).second) {
         LOG_NEW_OBJECT(Render_Vulkan, "New Pipeline {:016X}", hash);
 
         PLConfigEntry entry{
@@ -767,7 +886,7 @@ bool ShaderDiskCache::InitVSCache(const std::atomic_bool& stop_loading,
                 LOG_DEBUG(Render_Vulkan, "    linked with existing SPIRV {:016X}.",
                           entry->spirv_entry_id);
 
-                iter_config->second = &shader_it->second;
+                iter_config->second = {&shader_it->second, entry->spirv_entry_id};
                 known_vertex_programs.emplace(entry->program_entry_id).second;
             } else {
                 // Cached SPIRV not found, need to recompile.
@@ -870,7 +989,7 @@ bool ShaderDiskCache::InitVSCache(const std::atomic_bool& stop_loading,
                 }
 
                 // Asign the SPIRV shader to the config
-                iter_config->second = &iter_prog->second;
+                iter_config->second = {&iter_prog->second, spirv_id};
 
                 LOG_DEBUG(Render_Vulkan, "    linked with SPIRV {:016X}.", entry->spirv_entry_id);
             }
@@ -1403,7 +1522,7 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
             }
 
             known_graphic_pipelines.emplace(curr.Id());
-            auto pl_hash_opt = entry->pl_info.OptimizedHash(parent.instance);
+            auto pl_hash_opt = PipelineKey(entry->pl_info);
 
             if (graphics_pipelines.find(pl_hash_opt) != graphics_pipelines.end()) {
                 // Multiple entries can have the same optimized hash. Skip if that's the case.
@@ -1428,7 +1547,7 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
                               entry->pl_info.shader_ids[ProgramType::VS], curr.Id());
                     continue;
                 }
-                shaders[ProgramType::VS] = it_vs->second;
+                shaders[ProgramType::VS] = it_vs->second.shader;
             } else {
                 shaders[ProgramType::VS] = &parent.trivial_vertex_shader;
             }

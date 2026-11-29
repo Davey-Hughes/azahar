@@ -2,6 +2,8 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <cstdlib>
+#include <chrono>
 #include <boost/container/static_vector.hpp>
 
 #include "common/common_paths.h"
@@ -12,6 +14,7 @@
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/loader/loader.h"
+#include "video_core/host_shaders/vulkan_ubershader_frag.h"
 #include "video_core/pica/shader_setup.h"
 #include "video_core/renderer_vulkan/pica_to_vk.h"
 #include "video_core/renderer_vulkan/vk_descriptor_update_queue.h"
@@ -56,7 +59,7 @@ AttribLoadFlags MakeAttribLoadFlag(Pica::PipelineRegs::VertexAttributeFormat for
     }
 }
 
-constexpr std::array<vk::DescriptorSetLayoutBinding, 6> BUFFER_BINDINGS = {{
+constexpr std::array<vk::DescriptorSetLayoutBinding, 7> BUFFER_BINDINGS = {{
     {0, vk::DescriptorType::eUniformBufferDynamic, 1, vk::ShaderStageFlagBits::eVertex},
     {1, vk::DescriptorType::eUniformBufferDynamic, 1,
      vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eGeometry},
@@ -64,6 +67,8 @@ constexpr std::array<vk::DescriptorSetLayoutBinding, 6> BUFFER_BINDINGS = {{
     {3, vk::DescriptorType::eUniformTexelBuffer, 1, vk::ShaderStageFlagBits::eFragment},
     {4, vk::DescriptorType::eUniformTexelBuffer, 1, vk::ShaderStageFlagBits::eFragment},
     {5, vk::DescriptorType::eUniformTexelBuffer, 1, vk::ShaderStageFlagBits::eFragment},
+    // Ubershader fs_config. Unused by specialized shaders.
+    {6, vk::DescriptorType::eUniformBufferDynamic, 1, vk::ShaderStageFlagBits::eFragment},
 }};
 
 template <u32 NumTex0>
@@ -82,13 +87,47 @@ constexpr std::array<vk::DescriptorSetLayoutBinding, 2> UTILITY_BINDINGS = {{
      vk::ShaderStageFlagBits::eFragment}, // tex_normal
 }};
 
+// PoC: AZAHAR_PIPELINE_WORKERS=N overrides the pipeline and shader worker counts.
+static std::size_t PipelineWorkerCount() {
+    if (const char* env = std::getenv("AZAHAR_PIPELINE_WORKERS")) {
+        if (const unsigned long n = std::strtoul(env, nullptr, 10); n > 0) {
+            LOG_INFO(Render_Vulkan, "Pipeline and shader workers: {} each (env)", n);
+            return n;
+        }
+    }
+    return std::max(std::thread::hardware_concurrency(), 2U) / 2;
+}
+
+static std::size_t PriorityWorkerCount() {
+    if (const char* env = std::getenv("AZAHAR_UBER_FIRST")) {
+        if (const unsigned long n = std::strtoul(env, nullptr, 10); n > 0) {
+            LOG_INFO(Render_Vulkan, "Priority workers (VS + ubershader pipelines): {} (env)", n);
+            return n;
+        }
+    }
+    return 0;
+}
+
+static bool UberFirstFront() {
+    const char* env = std::getenv("AZAHAR_UBER_FIRST");
+    const bool front = env && std::string_view{env} == "front";
+    if (front) {
+        LOG_INFO(Render_Vulkan, "Priority work (VS + ubershader pipelines): queue front (env)");
+    }
+    return front;
+}
+
 PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                              RenderManager& renderpass_cache_, DescriptorUpdateQueue& update_queue_)
-    : instance{instance_}, scheduler{scheduler_}, renderpass_cache{renderpass_cache_},
+    : instance{instance_}, poc_library_reset{instance_.GetDevice()}, scheduler{scheduler_},
+      renderpass_cache{renderpass_cache_},
       update_queue{update_queue_},
-      num_worker_threads{std::max(std::thread::hardware_concurrency(), 2U) / 2},
+      num_worker_threads{PipelineWorkerCount()},
       pipeline_workers{num_worker_threads, "Pipeline workers"},
       shader_workers{num_worker_threads, "Shader workers"},
+      priority_workers{PriorityWorkerCount(), "Priority workers"},
+      short_workers{PocShortFirstMode() == 2 ? std::size_t{1} : std::size_t{0}, "Short pipeline workers"},
+      uber_first_front{UberFirstFront()},
       descriptor_heaps{
           DescriptorHeap{instance, scheduler.GetMasterSemaphore(), BUFFER_BINDINGS, 32},
           DescriptorHeap{instance, scheduler.GetMasterSemaphore(), TEXTURE_BINDINGS<1>},
@@ -128,6 +167,15 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         ++i;
     }
 
+    if (Settings::values.use_ubershaders.GetValue()) {
+        ubershader_fragment_shader =
+            std::make_unique<Shader>(instance, vk::ShaderStageFlagBits::eFragment,
+                                     std::string{HostShaders::VULKAN_UBERSHADER_FRAG});
+        if (!ubershader_fragment_shader->Handle()) {
+            LOG_ERROR(Render_Vulkan, "Ubershader failed to compile, ubershaders disabled");
+        }
+    }
+
     BuildLayout();
 }
 
@@ -147,8 +195,15 @@ void PipelineCache::BuildLayout() {
 }
 
 PipelineCache::~PipelineCache() {
-    pipeline_workers.WaitForRequests();
+    // A shader's compile thread can queue pipeline builds (AZAHAR_CHAIN_BUILD=1), and a parked
+    // build is re-queued by another pool's thread, so drain the shader threads first and the
+    // pipeline pools twice.
     shader_workers.WaitForRequests();
+    for (int pass = 0; pass < 2; ++pass) {
+        priority_workers.WaitForRequests();
+        pipeline_workers.WaitForRequests();
+        short_workers.WaitForRequests();
+    }
     SaveDriverPipelineDiskCache();
 }
 
@@ -160,6 +215,50 @@ void PipelineCache::LoadCache(const std::atomic_bool& stop_loading,
     if (flag_set) {
         QueueClearCacheLoadFlag(GetProgramID());
     }
+    PocPrewarmFragmentLibraries();
+}
+
+void PipelineCache::PocPrewarmFragmentLibraries() {
+    if (!instance.IsPocUberGplEnabled() || !ubershader_fragment_shader ||
+        !ubershader_fragment_shader->Handle() || !driver_pipeline_cache ||
+        !poc_prewarm_pipelines.empty()) {
+        return;
+    }
+    // In order of first use in lm2. One task builds them one after another: four ubershader
+    // compiles in parallel took 4-5 s each on the Thor, versus 2.1 s for one alone.
+    using VideoCore::PixelFormat;
+    std::vector<std::pair<PixelFormat, PixelFormat>> attachments{
+        {PixelFormat::RGBA8, PixelFormat::Invalid},
+        {PixelFormat::RGBA8, PixelFormat::D24S8},
+        {PixelFormat::Invalid, PixelFormat::D24S8},
+        {PixelFormat::Invalid, PixelFormat::Invalid},
+    };
+    if (PocPrewarmRgb565Enabled()) {
+        // albw's first ubershader draws go to RGB565.
+        attachments.emplace_back(PixelFormat::RGB565, PixelFormat::Invalid);
+        attachments.emplace_back(PixelFormat::RGB565, PixelFormat::D24S8);
+    }
+    for (const auto& [color, depth] : attachments) {
+        PipelineInfo info{};
+        info.state.attachments.color = color;
+        info.state.attachments.depth = depth;
+        info.state.attachments.sample_count = 1;
+        info.state.blending.blend_enable = 1;
+        auto& pipeline = poc_prewarm_pipelines.emplace_back(std::make_unique<GraphicsPipeline>(
+            instance, renderpass_cache, info, *driver_pipeline_cache, *pipeline_layout,
+            std::array<Shader*, 3>{&trivial_vertex_shader, ubershader_fragment_shader.get(),
+                                   nullptr},
+            &pipeline_workers));
+        pipeline->SetPocUber(true);
+        pipeline->SetPocFragmentOnly(true);
+    }
+    pipeline_workers.QueuePriorityWork([this] {
+        for (const auto& pipeline : poc_prewarm_pipelines) {
+            pipeline->Build();
+        }
+    });
+    LOG_INFO(Render_Vulkan, "PoC GPL: prewarming {} fragment libraries, one at a time",
+             poc_prewarm_pipelines.size());
 }
 
 void PipelineCache::SwitchCache(u64 title_id, const std::atomic_bool& stop_loading,
@@ -420,13 +519,19 @@ bool PipelineCache::BindPipeline(PipelineInfo& info, bool wait_built) {
 
     const bool is_dirty = scheduler.IsStateDirty(StateFlags::Pipeline);
     const bool pipeline_dirty = (current_pipeline != pipeline) || is_dirty;
+    const bool dynamic_blend = instance.IsExtendedDynamicState3Supported();
+    const u16 write_mask = dynamic_blend ? info.GetFinalColorWriteMask(instance) : u16{0};
+    const u16 current_write_mask =
+        dynamic_blend ? current_info.GetFinalColorWriteMask(instance) : u16{0};
     scheduler.Record([this, is_dirty, pipeline_dirty, pipeline,
                       current_dynamic = current_info.dynamic_info, dynamic = info.dynamic_info,
                       descriptor_sets = bound_descriptor_sets, offsets = offsets,
                       current_rasterization = current_info.state.rasterization,
                       current_depth_stencil = current_info.state.depth_stencil,
                       rasterization = info.state.rasterization,
-                      depth_stencil = info.state.depth_stencil](vk::CommandBuffer cmdbuf) {
+                      depth_stencil = info.state.depth_stencil, dynamic_blend, write_mask,
+                      current_write_mask, blending = info.state.blending,
+                      current_blending = current_info.state.blending](vk::CommandBuffer cmdbuf) {
         if (dynamic.viewport != current_dynamic.viewport || is_dirty) {
             const vk::Viewport vk_viewport = {
                 .x = static_cast<f32>(dynamic.viewport.left),
@@ -521,9 +626,26 @@ bool PipelineCache::BindPipeline(PipelineInfo& info, bool wait_built) {
             }
         }
 
+        if (dynamic_blend) {
+            if (blending.value != current_blending.value || is_dirty) {
+                cmdbuf.setColorBlendEquationEXT(0, MakeBlendEquation(blending));
+            }
+            // Compare final masks: GetFinalColorWriteMask() zeroes the mask for an emulated NoOp
+            // logic op, so two draws can share a raw mask but need different final ones.
+            if (write_mask != current_write_mask || is_dirty) {
+                cmdbuf.setColorWriteMaskEXT(0, static_cast<vk::ColorComponentFlags>(write_mask));
+            }
+        }
+
         if (pipeline_dirty) {
             if (!pipeline->IsDone()) {
+                const auto start = std::chrono::steady_clock::now();
                 pipeline->WaitDone();
+                const auto waited = std::chrono::steady_clock::now() - start;
+                wait_count.fetch_add(1, std::memory_order_relaxed);
+                wait_ns.fetch_add(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(waited).count(),
+                    std::memory_order_relaxed);
             }
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
         }
@@ -621,6 +743,41 @@ void PipelineCache::UseFragmentShader(const Pica::RegsInternal& regs,
         current_shaders[ProgramType::FS] = (*res).second;
         shader_hashes[ProgramType::FS] = (*res).first;
     }
+}
+
+void PipelineCache::UseUbershaderFragmentShader() {
+    current_shaders[ProgramType::FS] = ubershader_fragment_shader.get();
+    shader_hashes[ProgramType::FS] = UBERSHADER_FS_HASH;
+}
+
+bool PipelineCache::IsPipelineReady(PipelineInfo& info) {
+    for (u32 i = 0; i < MAX_SHADER_STAGES; i++) {
+        info.state.shader_ids[i] = shader_hashes[i];
+    }
+    // ShaderDiskCache::GetPipeline() (vk_shader_disk_cache.cpp) can clear the geometry shader when
+    // it creates a pipeline; keep it so the next lookup in this draw hashes the same stages.
+    Shader* const geometry_shader = current_shaders[ProgramType::GS];
+    const u64 geometry_hash = shader_hashes[ProgramType::GS];
+    GraphicsPipeline* const pipeline = curr_disk_cache->GetPipeline(info);
+    current_shaders[ProgramType::GS] = geometry_shader;
+    shader_hashes[ProgramType::GS] = geometry_hash;
+    last_ready_check = pipeline;
+    return pipeline->IsDone() || pipeline->TryBuild(false);
+}
+
+bool PipelineCache::IsTrivialVertexPipelineReady(PipelineInfo& info) {
+    const auto shaders = current_shaders;
+    const auto hashes = shader_hashes;
+    UseTrivialVertexShader();
+    UseTrivialGeometryShader();
+    const bool ready = IsPipelineReady(info);
+    current_shaders = shaders;
+    shader_hashes = hashes;
+    return ready;
+}
+
+Pica::Shader::FSConfig PipelineCache::MakeFSConfig(const Pica::RegsInternal& regs) const {
+    return Pica::Shader::FSConfig{regs, profile};
 }
 
 void PipelineCache::QueryBlendEmulation(const Pica::RegsInternal& regs, bool& rgb_emulation,

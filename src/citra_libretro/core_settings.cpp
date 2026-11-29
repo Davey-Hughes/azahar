@@ -2,13 +2,18 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <cstdlib>
+#include <map>
+#include <string>
 #include <boost/hana/string.hpp>
 
 #include "citra_libretro/core_settings.h"
 #include "citra_libretro/environment.h"
+#include "citra_libretro/video_views.h"
 
 #include "common/file_util.h"
 #include "common/settings.h"
+#include "core/core.h"
 #include "core/hle/service/cfg/cfg.h"
 
 namespace BaseKeys = Settings::HKeys;
@@ -41,6 +46,8 @@ namespace cpu {
 static constexpr const char* use_cpu_jit = citra_setting(BaseKeys::use_cpu_jit);
 static constexpr const char* use_fastinterp = citra_setting(BaseKeys::use_fastinterp);
 static constexpr const char* cpu_clock_percentage = citra_setting(BaseKeys::cpu_clock_percentage);
+// Personal build option, not upstream.
+static constexpr const char* fastmem = "citra_fastmem";
 } // namespace cpu
 
 namespace system {
@@ -65,9 +72,18 @@ static constexpr const char* texture_filter = citra_setting(BaseKeys::texture_fi
 static constexpr const char* texture_sampling = citra_setting(BaseKeys::texture_sampling);
 static constexpr const char* custom_textures = citra_setting(BaseKeys::custom_textures);
 static constexpr const char* dump_textures = citra_setting(BaseKeys::dump_textures);
+// Personal build options (ubershader PoC), not upstream.
+static constexpr const char* shader_compilation = "citra_shader_compilation";
+static constexpr const char* fast_pipeline_linking = "citra_fast_pipeline_linking";
+static constexpr const char* fog_uniform = "citra_fog_uniform";
+static constexpr const char* lean_vertex_shaders = "citra_lean_vertex_shaders";
+static constexpr const char* merge_tev_inputs = "citra_merge_tev_inputs";
+static constexpr const char* early_pipeline_builds = "citra_early_pipeline_builds";
+static constexpr const char* vertex_threads = "citra_vertex_threads";
 } // namespace graphics
 
 namespace layout {
+static constexpr const char* frontend_layout = citra_setting(BaseKeys::frontend_layout);
 static constexpr const char* layout_option = citra_setting(BaseKeys::layout_option);
 static constexpr const char* swap_screen = citra_setting(BaseKeys::swap_screen);
 static constexpr const char* swap_screen_mode = citra_setting(BaseKeys::swap_screen_mode);
@@ -176,6 +192,24 @@ static constexpr retro_core_option_v2_definition option_definitions[] = {
             { nullptr, nullptr }
         },
         config::enabled
+    },
+    {
+        config::cpu::fastmem,
+        "Fast Memory Access",
+        "Fast Memory Access",
+        "Let the CPU JIT reach emulated memory with a single host load or store instead of a "
+        "page table lookup, using a host memory mirror of the guest address space. About 7% "
+        "less CPU time in Luigi's Mansion 2 and A Link Between Worlds. Experimental, so off by "
+        "default: if a game crashes or freezes with it on, turn it off. Linux and Android only. "
+        "Takes effect when a game starts.",
+        nullptr,
+        config::category::cpu,
+        {
+            { config::disabled, "Disabled" },
+            { config::enabled, "Enabled" },
+            { nullptr, nullptr }
+        },
+        config::disabled
     },
     {
         config::cpu::cpu_clock_percentage,
@@ -377,6 +411,129 @@ static constexpr retro_core_option_v2_definition option_definitions[] = {
         config::enabled
     },
     {
+        config::graphics::shader_compilation,
+        "Shader Compilation (Vulkan)",
+        "Shader Compilation",
+        "How the Vulkan renderer handles a shader it hasn't compiled yet. Synchronous waits for "
+        "it (stutter). Asynchronous skips those draws until it's ready. Asynchronous + "
+        "Ubershaders draws them with a generic shader meanwhile; it needs EDS3 (Turnip, RADV) "
+        "and otherwise acts as Asynchronous. Restart RetroArch to apply.",
+        nullptr,
+        config::category::graphics,
+        {
+            { "ubershaders", "Asynchronous + Ubershaders" },
+            { "async", "Asynchronous" },
+            { "sync", "Synchronous" },
+            { nullptr, nullptr }
+        },
+        "ubershaders"
+    },
+    {
+        config::graphics::fast_pipeline_linking,
+        "Fast Pipeline Linking (Vulkan)",
+        "Fast Pipeline Linking",
+        "Link pipelines from shared shader libraries (VK_EXT_graphics_pipeline_library), which "
+        "cuts compile stutter. Needs Turnip or RADV; ignored elsewhere. Restart RetroArch to "
+        "apply.",
+        nullptr,
+        config::category::graphics,
+        {
+            { config::enabled, "Enabled" },
+            { config::disabled, "Disabled" },
+            { nullptr, nullptr }
+        },
+        config::enabled
+    },
+    {
+        config::graphics::fog_uniform,
+        "Fog Without Shader Variants (Vulkan)",
+        "Fog Without Shader Variants",
+        "Fragment shaders read fog on/off from uniform data instead of compiling one variant "
+        "with fog and one without. Fewer shaders to compile in games that switch fog per draw "
+        "(Luigi's Mansion 2), but the shaders that take it carry the fog code, which makes "
+        "compiles slower in games that rarely draw with fog (Ocarina of Time 3D with Always). "
+        "After First Fog Draw applies it only once the game has drawn with fog; Per Shader only "
+        "to shaders already seen with fog. Restart RetroArch to apply.",
+        nullptr,
+        config::category::graphics,
+        {
+            { config::disabled, "Disabled" },
+            { "seen", "After First Fog Draw" },
+            { "config", "Per Shader" },
+            { "always", "Always" },
+            { nullptr, nullptr }
+        },
+        config::disabled
+    },
+    {
+        config::graphics::lean_vertex_shaders,
+        "Lean Vertex Shaders",
+        "Lean Vertex Shaders",
+        "Generate vertex shaders without the branches their bool uniforms rule out, and with "
+        "plain if/else blocks instead of a jump loop where the program only jumps forward. The "
+        "shaders compile faster (A Link Between Worlds, Super Mario 3D Land) and draw the same. "
+        "Restart RetroArch to apply.",
+        nullptr,
+        config::category::graphics,
+        {
+            { config::disabled, "Disabled" },
+            { config::enabled, "Enabled" },
+            { nullptr, nullptr }
+        },
+        config::enabled
+    },
+    {
+        config::graphics::merge_tev_inputs,
+        "Merge Equivalent Fragment Shaders",
+        "Merge Equivalent Fragment Shaders",
+        "Fragment shaders whose texture combiner stages differ only in inputs the stage never "
+        "reads share one shader. Fewer shaders to compile (A Link Between Worlds builds 7% "
+        "fewer pipelines) and the same frames. Restart RetroArch to apply.",
+        nullptr,
+        config::category::graphics,
+        {
+            { config::disabled, "Disabled" },
+            { config::enabled, "Enabled" },
+            { nullptr, nullptr }
+        },
+        config::enabled
+    },
+    {
+        config::graphics::early_pipeline_builds,
+        "Early Pipeline Builds (Vulkan)",
+        "Early Pipeline Builds",
+        "Build a pipeline as soon as its shaders finish compiling when only a quick link is "
+        "left, on a thread of its own, instead of when the game next draws with it. Fewer "
+        "draws stay on the slower ubershader after a burst of new shaders (Super Mario 3D "
+        "Land, Luigi's Mansion 2). Needs Fast Pipeline Linking. Restart RetroArch to apply.",
+        nullptr,
+        config::category::graphics,
+        {
+            { config::disabled, "Disabled" },
+            { config::enabled, "Enabled" },
+            { nullptr, nullptr }
+        },
+        config::enabled
+    },
+    {
+        config::graphics::vertex_threads,
+        "Parallel CPU Vertex Shading",
+        "Parallel CPU Vertex Shading",
+        "Shade vertices on more than one CPU thread in draws the emulator runs on the CPU: "
+        "ubershader draws whose vertex pipeline isn't built yet, and every draw with hardware "
+        "shaders off. Shortens some first-play stutters (Luigi's Mansion 2: up to 28 ms per "
+        "frame with 3 threads) and uses more CPU. Takes effect when a game starts.",
+        nullptr,
+        config::category::graphics,
+        {
+            { config::disabled, "Disabled" },
+            { "2", "2 Threads" },
+            { "3", "3 Threads" },
+            { nullptr, nullptr }
+        },
+        config::disabled
+    },
+    {
         config::graphics::resolution_factor,
         "Internal Resolution",
         "Internal Resolution",
@@ -473,10 +630,34 @@ static constexpr retro_core_option_v2_definition option_definitions[] = {
 
     // Layout Category
     {
+        config::layout::frontend_layout,
+        "Frontend Layout and 3D",
+        "Frontend Layout and 3D",
+        "Let the frontend lay out the 3DS screens and show 3D, with its own "
+        "screen layout, stereo 3D mode and a shader for each screen and eye. "
+        "'Auto' does this where the frontend can: always in its stereo 3D "
+        "modes and on a headset, and in its 2D mode only while Screen Layout "
+        "is Default Top-Bottom or Single Screen Only and Stereoscopic 3D Mode "
+        "is Off. Otherwise, and always with 'Off', Screen Layout and "
+        "Stereoscopic 3D Mode apply. Prominent 3DS Screen picks which screen "
+        "the frontend shows first.",
+        nullptr,
+        config::category::layout,
+        {
+            { "auto", "Auto" },
+            { "off", "Off" },
+            { nullptr, nullptr }
+        },
+        "auto"
+    },
+    {
         config::layout::layout_option,
         "Screen Layout",
         "Screen Layout",
-        "Choose how the 3DS screens are arranged in the display.",
+        "Choose how the 3DS screens are arranged in the display. While the "
+        "frontend lays out the screens (Frontend Layout and 3D), Single Screen "
+        "Only gives it the prominent screen alone, and every other layout "
+        "gives it both screens.",
         nullptr,
         config::category::layout,
         {
@@ -492,7 +673,9 @@ static constexpr retro_core_option_v2_definition option_definitions[] = {
         config::layout::swap_screen,
         "Prominent 3DS Screen",
         "Prominent Screen",
-        "Choose which screen is displayed prominently in single screen or large screen layouts.",
+        "Choose which screen is displayed prominently in single screen or large screen layouts. "
+        "While the frontend lays out the screens (Frontend Layout and 3D), this "
+        "chooses which screen the frontend shows first.",
         nullptr,
         config::category::layout,
         {
@@ -521,7 +704,8 @@ static constexpr retro_core_option_v2_definition option_definitions[] = {
         "Large Screen Proportion",
         "Large Screen Proportion",
         "How many times larger the main screen is compared to the small screen "
-        "in the Large Screen layout.",
+        "in the Large Screen layout. Not used while the frontend lays out the "
+        "screens (Frontend Layout and 3D).",
         nullptr,
         config::category::layout,
         {
@@ -561,7 +745,9 @@ static constexpr retro_core_option_v2_definition option_definitions[] = {
         "single red/cyan image for use with red/cyan glasses. 'Interlaced' alternates "
         "the eyes on odd and even scanlines for interlaced 3D displays, and 'Reverse "
         "Interlaced' swaps which eye is on which line. 'Cardboard VR' outputs side by "
-        "side with lens-distortion correction for Cardboard-style viewers.",
+        "side with lens-distortion correction for Cardboard-style viewers. Not "
+        "used while the frontend lays out the screens (Frontend Layout and 3D); "
+        "its stereo mode applies instead.",
         nullptr,
         config::category::layout,
         {
@@ -580,8 +766,9 @@ static constexpr retro_core_option_v2_definition option_definitions[] = {
         config::layout::factor_3d,
         "Stereoscopic 3D Depth",
         "Stereo 3D Depth",
-        "Depth intensity of the stereoscopic 3D effect, as a percentage. Only used "
-        "when a 3D mode is active.",
+        "Depth intensity of the stereoscopic 3D effect, as a percentage. Used while "
+        "both eyes are shown: in the frontend's stereo modes, or with a "
+        "Stereoscopic 3D Mode other than Off.",
         nullptr,
         config::category::layout,
         {
@@ -590,7 +777,7 @@ static constexpr retro_core_option_v2_definition option_definitions[] = {
             {  "80",  "80%" }, {  "90",  "90%" }, { "100", "100%" },
             { nullptr, nullptr }
         },
-        "0"
+        "50"
     },
 
     // Storage Category
@@ -739,7 +926,23 @@ static const retro_core_options_v2 options_v2 = {
     const_cast<retro_core_option_v2_category*>(option_categories),
     const_cast<retro_core_option_v2_definition*>(option_definitions)};
 
+/// Whether the frontend shows the Layout options. New core options show until the core hides
+/// them; only options the frontend took reset this, as RetroArch sets a running core's
+/// environment again, ignoring every call, to read its system info.
+static bool layout_options_visible = true;
+
+static bool RETRO_CALLCONV UpdateOptionsDisplay(void) {
+    unsigned status = 0;
+    if (!LibRetro::GetVideoViewsStatus(&status)) {
+        status = 0;
+    }
+    return UpdateLayoutOptionsDisplay(
+        LibRetro::FetchVariable(config::layout::frontend_layout, "auto") != "off", status);
+}
+
 void RegisterCoreOptions(void) {
+    LibRetro::SetCoreOptionsUpdateDisplayCallback(UpdateOptionsDisplay);
+
     // Try v2 first, then fallback to v1 and v0 if needed
     unsigned version = 0;
     if (!LibRetro::GetCoreOptionsVersion(&version)) {
@@ -751,6 +954,7 @@ void RegisterCoreOptions(void) {
     if (version >= 2) {
         if (LibRetro::SetCoreOptionsV2(&options_v2)) {
             LOG_INFO(Frontend, "V2 core options set successfully");
+            layout_options_visible = true;
             return;
         }
     }
@@ -784,6 +988,7 @@ void RegisterCoreOptions(void) {
 
         if (LibRetro::SetCoreOptionsV1(options_v1.data())) {
             LOG_INFO(Frontend, "V1 core options set successfully");
+            layout_options_visible = true;
             return;
         }
     }
@@ -837,6 +1042,7 @@ void RegisterCoreOptions(void) {
     // Set V0 variables
     if (LibRetro::SetVariables(variables.data())) {
         LOG_INFO(Frontend, "V0 core options set successfully");
+        layout_options_visible = true;
     } else {
         LOG_ERROR(Frontend, "Failed to set core options with any version");
     }
@@ -975,6 +1181,30 @@ static Settings::GraphicsAPI GetGraphicsAPI(const std::string& name) {
     return LibRetro::GetPreferredRenderer();
 }
 
+// Personal build: the ubershader PoC's switches are AZAHAR_* environment variables, most read
+// once per process. Set them from the core options, unless the variable was already set when
+// the core first looked, so a desktop run can still override one from the shell.
+static void SetPocSwitch(const char* name, const char* value) {
+    static std::map<std::string, bool, std::less<>> set_outside;
+    const auto [it, first] = set_outside.try_emplace(name, std::getenv(name) != nullptr);
+    if (it->second) {
+        return;
+    }
+#ifdef _WIN32
+    _putenv_s(name, value != nullptr ? value : "");
+#else
+    if (value != nullptr) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+static void SetPocSwitch(const char* name, bool on) {
+    SetPocSwitch(name, on ? "1" : nullptr);
+}
+
 static void ParseGraphicsOptions(void) {
     Settings::values.graphics_api =
         GetGraphicsAPI(LibRetro::FetchVariable(config::graphics::graphics_api, "auto"));
@@ -997,6 +1227,64 @@ static void ParseGraphicsOptions(void) {
     Settings::values.use_disk_shader_cache =
         LibRetro::FetchVariable(config::graphics::use_disk_shader_cache, config::enabled) ==
         config::enabled;
+
+    // Personal build: the renderer reads these once, so only apply them before the emulator
+    // starts (retro_load_game), not on a mid-game option change.
+    if (!Core::System::GetInstance().IsPoweredOn()) {
+        const auto mode = LibRetro::FetchVariable(config::graphics::shader_compilation, "ubershaders");
+        Settings::values.async_shader_compilation = mode != "sync";
+        Settings::values.use_ubershaders = mode == "ubershaders";
+        Settings::values.ubershader_cpu_vertex = false;
+
+        const bool gpl = LibRetro::FetchVariable(config::graphics::fast_pipeline_linking,
+                                                 config::enabled) == config::enabled;
+        SetPocSwitch("AZAHAR_UBER_GPL", gpl);
+        SetPocSwitch("AZAHAR_SPEC_GPL", gpl);
+        SetPocSwitch("AZAHAR_GPL_PARK", gpl);
+        SetPocSwitch("AZAHAR_SKIP_UNREADY_FALLBACK", true);
+        // The branch carries upstream PR #2813, which specializes vertex shaders on the bool
+        // uniforms through PicaVSConfigState, so the disk cache can preload them. The PoC's
+        // version keys them differently from what the cache stores; keep it off.
+        SetPocSwitch("AZAHAR_VS_SPECIALIZE_BOOLS", false);
+
+        // Read once by Pica::Shader::GetFSFogUniformMode() (pica_fs_config.h); unset = off.
+        const auto fog = LibRetro::FetchVariable(config::graphics::fog_uniform, config::disabled);
+        SetPocSwitch("AZAHAR_FS_FOG_UNIFORM", fog == "seen"     ? "seen"
+                                              : fog == "config" ? "config"
+                                              : fog == "always" ? "1"
+                                                                : nullptr);
+
+        // Read by the vertex shader decompiler (glsl_shader_decompiler.cpp); unset = off.
+        const bool lean = LibRetro::FetchVariable(config::graphics::lean_vertex_shaders,
+                                                  config::enabled) == config::enabled;
+        SetPocSwitch("AZAHAR_VS_PRUNE_BOOL_BRANCHES", lean);
+        SetPocSwitch("AZAHAR_VS_STRUCTURED_JUMPS", lean);
+
+        // Read once by Pica::Shader::FSTevNormalizeEnabled() (pica_fs_config.h); unset = on.
+        const bool merge = LibRetro::FetchVariable(config::graphics::merge_tev_inputs,
+                                                   config::enabled) == config::enabled;
+        SetPocSwitch("AZAHAR_FS_TEV_NORMALIZE", merge ? "1" : "0");
+
+        // Read once by Vulkan::PocChainBuildMode() and Vulkan::PocShortFirstMode()
+        // (vk_graphics_pipeline.cpp); unset = off.
+        const bool early = LibRetro::FetchVariable(config::graphics::early_pipeline_builds,
+                                                   config::enabled) == config::enabled;
+        SetPocSwitch("AZAHAR_CHAIN_BUILD", early ? "short" : nullptr);
+        SetPocSwitch("AZAHAR_SHORT_FIRST", early ? "own" : nullptr);
+
+        // Read when PicaCore is constructed (PicaCore::InitVertexThreads() in
+        // src/video_core/pica/pica_core_vertex_threads.cpp); unset = off.
+        const auto vertex_threads =
+            LibRetro::FetchVariable(config::graphics::vertex_threads, config::disabled);
+        SetPocSwitch("AZAHAR_VERTEX_THREADS", vertex_threads == "2"   ? "2"
+                                              : vertex_threads == "3" ? "3"
+                                                                      : nullptr);
+
+        // Read when System::Init() builds the MemorySystem (src/core/memory.cpp); unset = off.
+        const bool fastmem =
+            LibRetro::FetchVariable(config::cpu::fastmem, config::disabled) == config::enabled;
+        SetPocSwitch("AZAHAR_FASTMEM", fastmem);
+    }
 
     auto resolution = LibRetro::FetchVariable(config::graphics::resolution_factor, "1");
     Settings::values.resolution_factor = std::stoi(resolution);
@@ -1041,22 +1329,17 @@ static Settings::StereoRenderOption GetStereoRenderOption(const std::string& nam
 }
 
 static void ParseLayoutOptions(void) {
-    Settings::values.layout_option =
+    LibRetro::settings.frontend_layout =
+        LibRetro::FetchVariable(config::layout::frontend_layout, "auto") != "off";
+
+    LibRetro::settings.layout_option =
         GetLayoutOption(LibRetro::FetchVariable(config::layout::layout_option, "default"));
 
-    Settings::values.render_3d =
+    LibRetro::settings.render_3d =
         GetStereoRenderOption(LibRetro::FetchVariable(config::layout::render_3d, "off"));
 
-    Settings::values.factor_3d =
-        static_cast<u32>(std::stoi(LibRetro::FetchVariable(config::layout::factor_3d, "0")));
-
-    // EmuWindow::get3DMode() forces the mode Off on mobile builds while
-    // render_3d_which_display is None, which is its default and which no
-    // libretro code path ever changes — so render_3d alone is inert on Android.
-    Settings::values.render_3d_which_display =
-        (Settings::values.render_3d.GetValue() == Settings::StereoRenderOption::Off)
-            ? Settings::StereoWhichDisplay::None
-            : Settings::StereoWhichDisplay::Both;
+    LibRetro::settings.factor_3d =
+        static_cast<u32>(std::stoi(LibRetro::FetchVariable(config::layout::factor_3d, "50")));
 
     Settings::values.swap_screen =
         LibRetro::FetchVariable(config::layout::swap_screen, "Top") == "Bottom";
@@ -1067,6 +1350,57 @@ static void ParseLayoutOptions(void) {
     auto large_screen_proportion =
         LibRetro::FetchVariable(config::layout::large_screen_proportion, "4.00");
     Settings::values.large_screen_proportion = std::stof(large_screen_proportion);
+
+    ApplyLayoutSettings();
+}
+
+void ApplyLayoutSettings(void) {
+    const auto& views = VideoViews::CurrentMode();
+    if (views.active) {
+        Settings::values.layout_option =
+            views.single ? Settings::LayoutOption::SingleScreen : Settings::LayoutOption::Default;
+        Settings::values.render_3d = views.stereo ? Settings::StereoRenderOption::SideBySideFull
+                                                  : Settings::StereoRenderOption::Off;
+    } else {
+        Settings::values.layout_option = LibRetro::settings.layout_option;
+        Settings::values.render_3d = LibRetro::settings.render_3d;
+    }
+
+    const bool both_eyes =
+        Settings::values.render_3d.GetValue() != Settings::StereoRenderOption::Off;
+
+    // EmuWindow::get3DMode() forces the mode Off on mobile builds while
+    // render_3d_which_display is None, its default, so render_3d alone is
+    // inert on Android.
+    Settings::values.render_3d_which_display =
+        both_eyes ? Settings::StereoWhichDisplay::Both : Settings::StereoWhichDisplay::None;
+
+    // Games render a second eye whenever the slider is up.
+    Settings::values.factor_3d = both_eyes ? LibRetro::settings.factor_3d : 0u;
+}
+
+std::array<retro_core_option_display, 2> LayoutOptionsDisplay(bool frontend_layout,
+                                                              unsigned status) {
+    // The frontend's stereo modes use views whatever these say; in its 2D mode they decide
+    // whether views are used. Screen Layout always shows, as it picks whether the views are of
+    // one screen or both.
+    const bool visible = !(frontend_layout && (status & RETRO_VIDEO_VIEWS_STATUS_PRESENTS) &&
+                           (status & RETRO_VIDEO_VIEWS_STATUS_STEREO));
+    return {
+        {{config::layout::large_screen_proportion, visible}, {config::layout::render_3d, visible}}};
+}
+
+bool UpdateLayoutOptionsDisplay(bool frontend_layout, unsigned status) {
+    const auto display = LayoutOptionsDisplay(frontend_layout, status);
+    // They show and hide together.
+    if (display[0].visible == layout_options_visible) {
+        return false;
+    }
+    for (const auto& option : display) {
+        LibRetro::SetCoreOptionsDisplay(&option);
+    }
+    layout_options_visible = display[0].visible;
+    return true;
 }
 
 static void ParseStorageOptions(void) {

@@ -2,11 +2,22 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <cstdlib>
+#include <fmt/ranges.h>
+#include <optional>
+#include <string_view>
+#ifdef __linux__
+#include <time.h>
+#include <unistd.h>
+#include <sys/resource.h>
+#endif
+
 #include "common/alignment.h"
 #include "common/literals.h"
 #include "common/logging/log.h"
 #include "common/math_util.h"
 #include "common/microprofile.h"
+#include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/loader/loader.h"
@@ -17,6 +28,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/shader/generator/fs_config_uniform.h"
 #include "video_core/texture/texture_decode.h"
 
 namespace Vulkan {
@@ -55,6 +67,25 @@ struct DrawParams {
     return std::min(max_size, TEXTURE_BUFFER_SIZE);
 }
 
+/// The draw rectangle clipped to the PICA scissor box, for scissor mode "Include". The box comes
+/// from FramebufferHelper::Scissor() in the same scaled framebuffer coordinates as draw_rect (left
+/// and bottom inclusive, right and top exclusive). FragmentModule::WriteScissor() in
+/// src/video_core/shader/generator/spv_fs_shader_gen.cpp keeps a fragment when
+/// left <= x < right and bottom <= y < top at its pixel center, which with integer edges is the
+/// same set of pixels. An empty box gives an empty scissor: the shader would discard everything.
+[[nodiscard]] Common::Rectangle<u32> ClipToPicaScissor(const Common::Rectangle<u32>& draw_rect,
+                                                       const Common::Rectangle<s32>& scissor) {
+    const s64 left = std::max<s64>(draw_rect.left, scissor.left);
+    const s64 right = std::min<s64>(draw_rect.right, scissor.right);
+    const s64 bottom = std::max<s64>(draw_rect.bottom, scissor.bottom);
+    const s64 top = std::min<s64>(draw_rect.top, scissor.top);
+    if (left >= right || bottom >= top) {
+        return {draw_rect.left, draw_rect.bottom, draw_rect.left, draw_rect.bottom};
+    }
+    return {static_cast<u32>(left), static_cast<u32>(top), static_cast<u32>(right),
+            static_cast<u32>(bottom)};
+}
+
 } // Anonymous namespace
 
 RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore& pica,
@@ -75,7 +106,9 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
                      TextureBufferSize(instance)},
       texture_lf_buffer{instance, scheduler, vk::BufferUsageFlagBits::eUniformTexelBuffer,
                         TextureBufferSize(instance)},
-      async_shaders{Settings::values.async_shader_compilation.GetValue()} {
+      async_shaders{Settings::values.async_shader_compilation.GetValue()},
+      use_ubershaders{async_shaders && Settings::values.use_ubershaders.GetValue()},
+      ubershader_cpu_vertex{Settings::values.ubershader_cpu_vertex.GetValue()} {
 
     vertex_buffers.fill(stream_buffer.Handle());
 
@@ -110,7 +143,10 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
         .range = VK_WHOLE_SIZE,
     });
 
-    scheduler.RegisterOnSubmit([&renderpass_cache] { renderpass_cache.EndRendering(); });
+    scheduler.RegisterOnSubmit([this, &renderpass_cache] {
+        renderpass_cache.EndRendering();
+        gpu_draw_timer.OnSubmit();
+    });
 
     // Prepare the static buffer descriptor set.
     const auto buffer_set = pipeline_cache.Acquire(DescriptorHeapType::Buffer);
@@ -120,6 +156,8 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
     update_queue.AddTexelBuffer(buffer_set, 3, *texture_lf_view);
     update_queue.AddTexelBuffer(buffer_set, 4, *texture_rg_view);
     update_queue.AddTexelBuffer(buffer_set, 5, *texture_rgba_view);
+    update_queue.AddBuffer(buffer_set, 6, uniform_buffer.Handle(), 0,
+                           sizeof(Pica::Shader::FSConfigUniformData));
 
     const auto texture_set = pipeline_cache.Acquire(DescriptorHeapType::Texture);
     Surface& null_surface = res_cache.GetSurface(VideoCore::NULL_SURFACE_ID);
@@ -139,13 +177,164 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
     update_queue.AddStorageImage(utility_set, 0, null_surface_storage_view);
     update_queue.AddImageSampler(utility_set, 1, 0, null_surface_view, null_sampler.Handle());
     update_queue.Flush();
+
+    if (use_ubershaders && !pipeline_cache.IsUbershaderAvailable()) {
+        use_ubershaders = false;
+    }
+    // PoC debug switch: send every supported draw through the ubershader, even when its
+    // specialized pipeline is ready, so the ubershader's output can be compared with M0.
+    force_ubershader = use_ubershaders && std::getenv("AZAHAR_UBERSHADER_FORCE") != nullptr;
+    const char* small_draws = std::getenv("AZAHAR_UBERSHADER_SMALL_DRAWS");
+    ubershader_small_draws = !(small_draws && std::string_view{small_draws} == "0");
+    const char* skip_unready = std::getenv("AZAHAR_SKIP_UNREADY_FALLBACK");
+    skip_unready_fallback = skip_unready && std::string_view{skip_unready} == "1";
+    if (const char* slow_ms = std::getenv("AZAHAR_SLOW_FRAME_MS")) {
+        slow_frame_ms = static_cast<u32>(std::strtoul(slow_ms, nullptr, 10));
+        LOG_INFO(Render_Vulkan, "Slow frame log: frames over {} ms", slow_frame_ms);
+    }
+    const char* worker_nice = std::getenv("AZAHAR_WORKER_NICE");
+    LOG_INFO(Render_Vulkan,
+             "Ubershaders: {} (cpu vertex: {}, forced: {}, small draws: {}, skip unready "
+             "fallback: {}, worker nice: {})",
+             use_ubershaders, ubershader_cpu_vertex, force_ubershader, ubershader_small_draws,
+             skip_unready_fallback, worker_nice ? worker_nice : "unset");
+    LOG_INFO(Render_Vulkan, "PoC pipeline queueing: chain build: {}, short first: {}",
+             PocChainBuildMode(), PocShortFirstMode());
 }
 
-RasterizerVulkan::~RasterizerVulkan() = default;
+RasterizerVulkan::~RasterizerVulkan() {
+    LogUbershaderStats();
+}
 
 void RasterizerVulkan::TickFrame() {
+    const auto wait_start = std::chrono::steady_clock::now();
     scheduler.WaitWorker();
+    frame_stats.wait_worker_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now() - wait_start)
+                                      .count();
     res_cache.TickFrame();
+
+    const auto now = std::chrono::steady_clock::now();
+    if (last_frame_time.time_since_epoch().count() != 0 &&
+        now - last_frame_time > std::chrono::milliseconds{50}) {
+        ++uber_stats.slow_frames;
+    }
+    if (slow_frame_ms != 0) {
+        LogSlowFrame(now);
+    }
+    last_frame_time = now;
+    if (++uber_stats.frames % 600 == 0) {
+        LogUbershaderStats();
+    }
+}
+
+void RasterizerVulkan::LogSlowFrame(std::chrono::steady_clock::time_point now) {
+    // Thread CPU time, run-queue wait, context switches and the thread id need Linux APIs; other
+    // platforms log them as 0.
+    u64 cpu_ns = 0;
+    u64 sched_runq_ns = 0;
+    u64 vcsw = 0;
+    u64 ivcsw = 0;
+    long tid = 0;
+#ifdef __linux__
+    timespec ts{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    cpu_ns = static_cast<u64>(ts.tv_sec) * 1'000'000'000 + static_cast<u64>(ts.tv_nsec);
+    // Run-queue wait: time the thread was runnable but not running (preempted).
+    if (std::FILE* f = std::fopen("/proc/thread-self/schedstat", "r")) {
+        unsigned long long run = 0, wait = 0;
+        if (std::fscanf(f, "%llu %llu", &run, &wait) == 2) {
+            sched_runq_ns = wait;
+        }
+        std::fclose(f);
+    }
+    rusage usage{};
+    getrusage(RUSAGE_THREAD, &usage);
+    vcsw = static_cast<u64>(usage.ru_nvcsw);
+    ivcsw = static_cast<u64>(usage.ru_nivcsw);
+    tid = static_cast<long>(gettid());
+#endif
+    const u64 pipeline_wait_ns = pipeline_cache.GetWaitStats().ns;
+    if (last_frame_time.time_since_epoch().count() != 0) {
+        const auto ns_since_epoch = [](std::chrono::steady_clock::time_point t) {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch())
+                .count();
+        };
+        const s64 start_ns = ns_since_epoch(last_frame_time);
+        const s64 end_ns = ns_since_epoch(now);
+        if (end_ns - start_ns > static_cast<s64>(slow_frame_ms) * 1'000'000) {
+            LOG_INFO(Render_Vulkan,
+                     "Slow frame: frame={} tid={} start_ns={} end_ns={} wall={:.1f}ms cpu={:.1f}ms "
+                     "draw={:.1f}ms draws={} uber_draws={} wait_worker={:.1f}ms "
+                     "pipeline_wait={:.1f}ms runq={:.1f}ms vcsw={} ivcsw={} "
+                     "uwait_small={} uwait_big={}",
+                     uber_stats.frames, tid, start_ns, end_ns,
+                     (end_ns - start_ns) / 1e6, (cpu_ns - last_frame_cpu_ns) / 1e6,
+                     frame_stats.draw_ns / 1e6, frame_stats.draws, frame_stats.uber_draws,
+                     frame_stats.wait_worker_ns / 1e6,
+                     (pipeline_wait_ns - last_pipeline_wait_ns) / 1e6,
+                     (sched_runq_ns - last_runq_ns) / 1e6, vcsw - last_vcsw, ivcsw - last_ivcsw,
+                     fmt::join(frame_stats.uber_wait[1], "/"),
+                     fmt::join(frame_stats.uber_wait[0], "/"));
+        }
+    }
+    last_frame_cpu_ns = cpu_ns;
+    last_pipeline_wait_ns = pipeline_wait_ns;
+    last_runq_ns = sched_runq_ns;
+    last_vcsw = vcsw;
+    last_ivcsw = ivcsw;
+    frame_stats = {};
+}
+
+void RasterizerVulkan::LogUbershaderStats() const {
+    const auto waits = pipeline_cache.GetWaitStats();
+    const auto pipelines = pipeline_cache.GetPipelineCounts();
+    LOG_INFO(Render_Vulkan,
+             "Ubershader stats: frames={} slow_frames={} waits={} wait_ms={} skipped={} "
+             "uber_gpu={} uber_cpu={} unsupported={} pipelines={} uber_pipelines={} "
+             "fallback_unready={}",
+             uber_stats.frames, uber_stats.slow_frames, waits.count, waits.ns / 1'000'000,
+             uber_stats.skipped, uber_stats.uber_gpu, uber_stats.uber_cpu, uber_stats.unsupported,
+             pipelines.specialized, pipelines.ubershader, uber_stats.fallback_unready);
+    LogDrawTimes();
+    if (uber_stats.unsupported == 0) {
+        return;
+    }
+    std::string by_gap;
+    for (std::size_t i = 1; i < uber_stats.unsupported_by_gap.size(); ++i) {
+        if (const u64 count = uber_stats.unsupported_by_gap[i]) {
+            by_gap += fmt::format(
+                " {}={}", Pica::Shader::UbershaderGapName(static_cast<Pica::Shader::UbershaderGap>(i)),
+                count);
+        }
+    }
+    LOG_INFO(Render_Vulkan, "Ubershader unsupported draws by feature:{}", by_gap);
+}
+
+void RasterizerVulkan::LogDrawTimes() const {
+    static constexpr std::array names{"specialized", "uber_gpu", "handoff", "fallback", "software"};
+    std::string line;
+    for (std::size_t path = 0; path < names.size(); ++path) {
+        for (std::size_t size = 0; size < 2; ++size) {
+            if (const u64 count = uber_stats.draw_count[path][size]) {
+                line += fmt::format(" {}{}={}/{}ms", names[path], size ? "_small" : "", count,
+                                    uber_stats.draw_ns[path][size] / 1'000'000);
+            }
+        }
+    }
+    LOG_INFO(Render_Vulkan, "Ubershader draw time (count/ms):{} cpu_vs={}ms", line,
+             uber_stats.cpu_vs_ns / 1'000'000);
+    const auto& hw = uber_stats.handoff_wait;
+    LOG_INFO(Render_Vulkan,
+             "PoC hand-off waits: vs_pending={} fs_pending={} gs_pending={} queued={} building={}",
+             hw[0], hw[1], hw[2], hw[3], hw[4]);
+    if (gpu_draw_timer.IsEnabled()) {
+        static constexpr std::array<const char*, GpuDrawTimer::NumCategories> gpu_names{
+            "specialized", "specialized_small", "uber_gpu", "uber_gpu_small", "handoff",
+            "handoff_small", "fallback", "fallback_small", "software", "software_small"};
+        LOG_INFO(Render_Vulkan, "GPU draw time (count/ms/avg):{}",
+                 gpu_draw_timer.Summary(gpu_names));
+    }
 }
 
 void RasterizerVulkan::LoadDefaultDiskResources(
@@ -208,7 +397,11 @@ void RasterizerVulkan::SyncDrawState() {
     pipeline_info.dynamic_info.blend_color = regs.framebuffer.output_merger.blend_const.raw;
     // SyncLogicOp();
     // SyncColorWriteMask();
+    // Blending disables the logic op, so keep it out of the pipeline key.
     pipeline_info.state.blending.logic_op = regs.framebuffer.output_merger.logic_op;
+    if (pipeline_info.state.blending.blend_enable) {
+        pipeline_info.state.blending.logic_op = Pica::FramebufferRegs::LogicOp::Copy;
+    }
 
     const u32 color_mask = regs.framebuffer.framebuffer.allow_color_write != 0
                                ? (regs.framebuffer.output_merger.depth_color_mask >> 8) & 0xF
@@ -270,6 +463,10 @@ void RasterizerVulkan::SetupVertexArray() {
     const u32 stride_alignment = instance.GetMinVertexStrideAlignment();
 
     VertexLayout& layout = pipeline_info.state.vertex_layout;
+    // StaticPipelineInfo::OptimizedHash() hashes the whole layout, so clear bindings past the ones
+    // this draw writes. Otherwise a previous draw's leftovers (or DrawTriangles()' zeroed software
+    // layout) give the same pipeline a different key.
+    layout.bindings = {};
     layout.binding_count = 0;
     layout.attribute_count = 16;
     enable_attributes.fill(false);
@@ -483,13 +680,44 @@ bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed) {
     return Draw(true, is_indexed);
 }
 
-bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
+void RasterizerVulkan::PocNoteVsBools() {
+    // PoC (AZAHAR_LOG_VS_BOOLS=1): log each new combination of vertex shader (config hash, as in
+    // the pipeline key) and PICA bool uniforms seen by an accelerated draw.
+    static const bool enabled = std::getenv("AZAHAR_LOG_VS_BOOLS") != nullptr;
+    if (!enabled) {
+        return;
+    }
+    u32 bools = 0;
+    for (u32 i = 0; i < pica.vs_setup.uniforms.b.size(); i++) {
+        bools |= u32{pica.vs_setup.uniforms.b[i]} << i;
+    }
+    const u64 vs = pipeline_info.state.shader_ids[0];
+    auto& seen = poc_vs_bools[vs];
+    if (seen.insert(bools).second) {
+        LOG_INFO(Render_Vulkan, "PoC VS bools: vs={:016x} b={:04x} combos_for_vs={} vs_seen={}",
+                 vs, bools, seen.size(), poc_vs_bools.size());
+    }
+}
+
+bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed, bool force_wait) {
     if (is_indexed) {
         SetupIndexArray();
     }
 
-    const bool wait_built = !async_shaders || regs.pipeline.num_vertices <= 6;
-    if (!pipeline_cache.BindPipeline(pipeline_info, wait_built)) {
+    const bool wait_built = force_wait || !async_shaders || regs.pipeline.num_vertices <= 6;
+    const bool poc_bound = pipeline_cache.BindPipeline(pipeline_info, wait_built);
+    PocNoteVsBools();
+    if (!poc_bound) {
+        if (uber_stats.skipped < 40) {
+            using Pica::Shader::Generator::ProgramType;
+            LOG_INFO(Render_Vulkan,
+                     "Skipped accelerated draw: frame={} vertices={} uber_fs={} force_wait={}",
+                     uber_stats.frames, regs.pipeline.num_vertices,
+                     pipeline_info.state.shader_ids[ProgramType::FS] ==
+                         PipelineCache::UBERSHADER_FS_HASH,
+                     force_wait);
+        }
+        ++uber_stats.skipped;
         return true;
     }
 
@@ -501,7 +729,13 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
         .is_indexed = is_indexed,
     };
 
-    scheduler.Record([this, params](vk::CommandBuffer cmdbuf) {
+    const bool uber_fs = pipeline_info.state.shader_ids[Pica::Shader::Generator::ProgramType::FS] ==
+                         PipelineCache::UBERSHADER_FS_HASH;
+    const auto timing =
+        gpu_draw_timer.Reserve(GpuDrawCategory(uber_fs ? DrawPath::UberGpu : DrawPath::Specialized));
+
+    scheduler.Record([this, params, timing](vk::CommandBuffer cmdbuf) {
+        GpuDrawTimer::WriteBefore(cmdbuf, timing);
         std::array<vk::DeviceSize, 16> offsets;
         std::transform(params.bindings.begin(), params.bindings.end(), offsets.begin(),
                        [](u32 offset) { return static_cast<vk::DeviceSize>(offset); });
@@ -511,6 +745,7 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
         } else {
             cmdbuf.draw(params.vertex_count, 1, 0, 0);
         }
+        GpuDrawTimer::WriteAfter(cmdbuf, timing);
     });
 
     return true;
@@ -547,6 +782,7 @@ void RasterizerVulkan::SetupIndexArray() {
 
 void RasterizerVulkan::DrawTriangles() {
     if (vertex_batch.empty()) {
+        ubershader_fallback_pending = false;
         return;
     }
 
@@ -559,8 +795,45 @@ void RasterizerVulkan::DrawTriangles() {
     Draw(false, false);
 }
 
+bool RasterizerVulkan::IsFallbackPipelineReady() {
+    PipelineInfo info = pipeline_info;
+    info.state.rasterization.topology.Assign(Pica::PipelineRegs::TriangleTopology::List);
+    info.state.vertex_layout = software_layout;
+    return pipeline_cache.IsTrivialVertexPipelineReady(info);
+}
+
 bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     MICROPROFILE_SCOPE(Vulkan_Drawing);
+
+    // A software draw that an accelerated attempt handed over (the CPU vertex path, or the GPU
+    // vertex path whose ubershader pipeline wasn't ready). Always clear the flag so it can't leak.
+    const bool fallback_draw = !accelerate && ubershader_fallback_pending;
+    ubershader_fallback_pending = false;
+
+    const auto draw_start = std::chrono::steady_clock::now();
+    if (fallback_draw) {
+        uber_stats.cpu_vs_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    draw_start - handoff_time)
+                                    .count();
+    }
+    const std::size_t draw_size = regs.pipeline.num_vertices <= 6 ? 1 : 0;
+    DrawPath draw_path = fallback_draw ? DrawPath::Fallback
+                         : accelerate  ? DrawPath::Specialized
+                                       : DrawPath::Software;
+    SCOPE_EXIT({
+        const auto path = static_cast<std::size_t>(draw_path);
+        const u64 elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now() - draw_start)
+                                   .count();
+        uber_stats.draw_ns[path][draw_size] += elapsed_ns;
+        ++uber_stats.draw_count[path][draw_size];
+        frame_stats.draw_ns += elapsed_ns;
+        ++frame_stats.draws;
+        if (draw_path == DrawPath::UberGpu || draw_path == DrawPath::Fallback) {
+            ++frame_stats.uber_draws;
+        }
+    });
+
     SyncDrawState();
 
     const bool shadow_rendering = regs.framebuffer.IsShadowRendering();
@@ -602,16 +875,79 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         fs_data_dirty = true;
     }
 
+    // Pick the fragment shader before the texture and uniform work, so a draw that hands itself
+    // to the CPU vertex path can leave before doing that work twice.
+    pipeline_cache.UseFragmentShader(regs, user_config);
+
+    bool force_wait = false;
+    std::optional<Pica::Shader::FSConfig> uber_fs_config;
+    // Small draws (6 or fewer vertices) take this path too. AccelerateDrawBatchInternal() makes
+    // them wait for their pipeline because skipping one is visible (fullscreen passes, clears),
+    // but the ubershader can draw them instead.
+    if (accelerate && use_ubershaders &&
+        (ubershader_small_draws || regs.pipeline.num_vertices > 6) &&
+        (!pipeline_cache.IsPipelineReady(pipeline_info) || force_ubershader)) {
+        const auto fs_config = pipeline_cache.MakeFSConfig(regs);
+        const auto gap = Pica::Shader::FindUbershaderGap(fs_config, user_config);
+        if (gap != Pica::Shader::UbershaderGap::None) {
+            // A feature the ubershader lacks: wait for the real pipeline, as upstream does
+            // without async compilation.
+            ++uber_stats.unsupported;
+            ++uber_stats.unsupported_by_gap[static_cast<std::size_t>(gap)];
+            force_wait = true;
+        } else {
+            if (GraphicsPipeline* const specialized = pipeline_cache.LastReadyCheck();
+                specialized && !specialized->IsDone()) {
+                ++frame_stats.uber_wait[regs.pipeline.num_vertices <= 6 ? 1 : 0]
+                                       [static_cast<std::size_t>(specialized->PocCurrentWaitState())];
+            }
+            pipeline_cache.UseUbershaderFragmentShader();
+            if (!ubershader_cpu_vertex && pipeline_cache.IsPipelineReady(pipeline_info)) {
+                // GPU vertex path: the game's vertex shader with the ubershader on the GPU.
+                uber_fs_config = fs_config;
+                ++uber_stats.uber_gpu;
+                draw_path = DrawPath::UberGpu;
+            } else {
+                GraphicsPipeline* const waiting =
+                    ubershader_cpu_vertex ? nullptr : pipeline_cache.LastReadyCheck();
+                if (skip_unready_fallback && !force_ubershader && !IsFallbackPipelineReady()) {
+                    // The CPU vertex path's pipeline isn't built either (at boot, or the first
+                    // draw to a new attachment format), and that path would wait for it: 3.2 s
+                    // at albw's boot. Draw as async mode does without the ubershader.
+                    pipeline_cache.UseFragmentShader(regs, user_config);
+                    ++uber_stats.fallback_unready;
+                } else {
+                    // CPU vertex path, or the GPU vertex path's pipeline isn't built yet: PICA
+                    // runs the vertex shader on the CPU (PicaCore::DrawArrays() in
+                    // src/video_core/pica/pica_core.cpp) and calls DrawTriangles().
+                    if (waiting) {
+                        ++uber_stats.handoff_wait[static_cast<std::size_t>(
+                            waiting->PocNoteHandoff())];
+                    }
+                    ubershader_fallback_pending = true;
+                    draw_path = DrawPath::Handoff;
+                    handoff_time = std::chrono::steady_clock::now();
+                    return false;
+                }
+            }
+        }
+    } else if (fallback_draw) {
+        pipeline_cache.UseUbershaderFragmentShader();
+        uber_fs_config = pipeline_cache.MakeFSConfig(regs);
+    }
+
     // Sync and bind the texture surfaces
     SyncTextureUnits(framebuffer);
     SyncUtilityTextures(framebuffer);
 
-    // Sync and bind the shader
-    pipeline_cache.UseFragmentShader(regs, user_config);
-
     // Sync the LUTs within the texture buffer
     SyncAndUploadLUTs();
     SyncAndUploadLUTsLF();
+    // Upload the fs_config block first: it can wrap the uniform buffer, and UploadUniforms()
+    // then re-uploads its blocks in the same draw.
+    if (uber_fs_config) {
+        UploadFsConfig(*uber_fs_config);
+    }
     UploadUniforms(accelerate);
 
     // Begin rendering
@@ -626,13 +962,25 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         viewport.y + viewport.height,
     };
     pipeline_info.dynamic_info.scissor = draw_rect;
+    if (Pica::Shader::FSHardwareScissorEnabled() &&
+        regs.rasterizer.scissor_test.mode == Pica::RasterizerRegs::ScissorMode::Include) {
+        // Shaders from the SPIR-V generator leave this test to the scissor
+        // (FramebufferConfig::MakeHardwareScissorKey()); the others still run it, to no effect.
+        pipeline_info.dynamic_info.scissor = ClipToPicaScissor(draw_rect, fb_helper.Scissor());
+    }
 
     // Draw the vertex batch
     bool succeeded = true;
     if (accelerate) {
-        succeeded = AccelerateDrawBatchInternal(is_indexed);
+        succeeded = AccelerateDrawBatchInternal(is_indexed, force_wait);
     } else {
+        // A CPU vertex draw waits even for the trivial VS + ubershader pipeline. There are only a
+        // few of those (one per attachment and fixed-state combination), and skipping instead
+        // dropped every such draw in the frame that first needed one (324 draws in one albw frame).
         pipeline_cache.BindPipeline(pipeline_info, true);
+        if (fallback_draw) {
+            ++uber_stats.uber_cpu;
+        }
 
         const u32 vertex_count = static_cast<u32>(vertex_batch.size());
         const u32 vertex_size = vertex_count * sizeof(HardwareVertex);
@@ -641,9 +989,13 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         std::memcpy(buffer, vertex_batch.data(), vertex_size);
         stream_buffer.Commit(vertex_size);
 
-        scheduler.Record([this, offset = offset, vertex_count](vk::CommandBuffer cmdbuf) {
+        const auto timing = gpu_draw_timer.Reserve(
+            GpuDrawCategory(fallback_draw ? DrawPath::Fallback : DrawPath::Software));
+        scheduler.Record([this, offset = offset, vertex_count, timing](vk::CommandBuffer cmdbuf) {
+            GpuDrawTimer::WriteBefore(cmdbuf, timing);
             cmdbuf.bindVertexBuffers(0, stream_buffer.Handle(), offset);
             cmdbuf.draw(vertex_count, 1, 0, 0);
+            GpuDrawTimer::WriteAfter(cmdbuf, timing);
         });
     }
 
@@ -1033,6 +1385,9 @@ void RasterizerVulkan::SyncAndUploadLUTs() {
 }
 
 void RasterizerVulkan::UploadUniforms(bool accelerate_draw) {
+    if (Pica::Shader::FSLightLoopEnabled()) {
+        SyncLightLoopInfo();
+    }
     const bool sync_vs_pica = accelerate_draw && pica.vs_setup.uniforms_dirty;
     if (!sync_vs_pica && !vs_data_dirty && !fs_data_dirty) {
         return;
@@ -1069,6 +1424,21 @@ void RasterizerVulkan::UploadUniforms(bool accelerate_draw) {
     }
 
     uniform_buffer.Commit(used_bytes);
+}
+
+void RasterizerVulkan::UploadFsConfig(const Pica::Shader::FSConfig& config) {
+    const auto data = Pica::Shader::BuildFSConfigUniform(config);
+    auto [ptr, offset, invalidate] = uniform_buffer.Map(sizeof(data), uniform_buffer_alignment);
+    if (invalidate) {
+        // The wrap leaves the bound VS-PICA, VS and FS uniform offsets pointing into the previous
+        // lap. Mark them dirty so RasterizerVulkan::UploadUniforms() re-uploads them.
+        vs_data_dirty = true;
+        fs_data_dirty = true;
+        pica.vs_setup.uniforms_dirty = true;
+    }
+    std::memcpy(ptr, &data, sizeof(data));
+    uniform_buffer.Commit(sizeof(data));
+    pipeline_cache.UpdateFsConfigRange(static_cast<u32>(offset));
 }
 
 bool RasterizerVulkan::DiskResourcesLoadCrashed(u64 title_id) {

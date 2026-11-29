@@ -1,0 +1,750 @@
+// SPDX-FileCopyrightText: Azahar Emulator Project
+// Copyright(c) 2026: PalindromicBreadLoaf(palindromicbreadloaf@tuta.com)
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+// PICA fragment ubershader for the Vulkan backend. Used only while a draw's specialized shader
+// compiles; see RasterizerVulkan::Draw() in src/video_core/renderer_vulkan/vk_rasterizer.cpp.
+
+#define NUM_TEV_STAGES 6
+#define NUM_LIGHTS 8
+#define NUM_LIGHTING_SAMPLERS 24
+
+// Matches FSUniformData in shader/generator/shader_uniforms.h.
+struct LightSrc {
+    vec3 specular_0;
+    vec3 specular_1;
+    vec3 diffuse;
+    vec3 ambient;
+    vec3 position;
+    vec3 spot_direction;
+    float dist_atten_bias;
+    float dist_atten_scale;
+};
+layout (set = 0, binding = 2, std140) uniform fs_data {
+    int framebuffer_scale;
+    int alphatest_ref;
+    float depth_scale;
+    float depth_offset;
+    float shadow_bias_constant;
+    float shadow_bias_linear;
+    int scissor_x1;
+    int scissor_y1;
+    int scissor_x2;
+    int scissor_y2;
+    int fog_lut_offset;
+    int proctex_noise_lut_offset;
+    int proctex_color_map_offset;
+    int proctex_alpha_map_offset;
+    int proctex_lut_offset;
+    int proctex_diff_lut_offset;
+    float proctex_bias;
+    int shadow_texture_bias;
+    ivec4 lighting_lut_offset[NUM_LIGHTING_SAMPLERS / 4];
+    vec3 fog_color;
+    vec2 proctex_noise_f;
+    vec2 proctex_noise_a;
+    vec2 proctex_noise_p;
+    vec3 lighting_global_ambient;
+    LightSrc light_src[NUM_LIGHTS];
+    vec4 const_color[NUM_TEV_STAGES];
+    vec4 tev_combiner_buffer_color;
+    vec3 tex_lod_bias;
+    vec4 tex_border_color[3];
+    vec4 blend_color;
+};
+
+// TEV inputs (Pica::Shader::UberTevInput).
+#define TEV_PRIMARY_COLOR 0
+#define TEV_PRIMARY_FRAGMENT_COLOR 1
+#define TEV_SECONDARY_FRAGMENT_COLOR 2
+#define TEV_TEXTURE0 3
+#define TEV_PREVIOUS_BUFFER 7
+#define TEV_CONSTANT 8
+#define TEV_PREVIOUS 9
+
+// Bits 0-3 of a packed TEV stage's z word (Pica::Shader::UberTevFlags).
+#define TEV_ACTIVE 1
+#define TEV_DOT3_RGBA 2
+#define TEV_BUFFER_COLOR 4
+#define TEV_BUFFER_ALPHA 8
+
+// Configuration selectors
+layout (set = 0, binding = 6, std140) uniform fs_config {
+    uint cfg_alpha_test_func;       // FramebufferRegs::CompareFunc
+    uint cfg_scissor_mode;          // RasterizerRegs::ScissorMode
+    uint cfg_depthmap_enable;       // 0 = Z-buffering, 1 = W-buffering
+    uint cfg_texture0_type;         // TexturingRegs::TextureConfig::TextureType
+    uint cfg_texture2_use_coord1;
+    uint cfg_combiner_buffer_mask;  // tev_combiner_buffer_input (8 bits)
+    uint cfg_fog_mode;              // TexturingRegs::FogMode
+    uint cfg_fog_flip;
+    uint cfg_lighting;              // LightConfig.raw
+    uint cfg_proctex_enable;
+    uint cfg_tex_border;            // 3 units x (enable_s | enable_t << 1)
+    uint cfg_shadow_flags;          // bit 0 = shadow_texture_orthographic, bit 1 = shadow_rendering
+    uint cfg_tex_used;              // bit n = texture unit n is sampled
+    uvec4 cfg_tev[NUM_TEV_STAGES];  // packed stages, see FSConfigUniformData::tev
+    uvec4 cfg_light[2];             // 8 packed Light.raw words
+    uvec4 cfg_lut_raw[2];           // 7 packed LutConfig.raw words (d0,d1,sp,fr,rr,rg,rb)
+    vec4 cfg_lut_scale[2];          // matching 7 LUT scales
+};
+
+// LUT slot indices into cfg_lut_raw / cfg_lut_scale.
+#define LUT_D0 0
+#define LUT_D1 1
+#define LUT_SP 2
+#define LUT_FR 3
+#define LUT_RR 4
+#define LUT_RG 5
+#define LUT_RB 6
+
+// LightingSampler enum values
+#define SAMPLER_D0 0u
+#define SAMPLER_D1 1u
+#define SAMPLER_FR 3u
+#define SAMPLER_RB 4u
+#define SAMPLER_RG 5u
+#define SAMPLER_RR 6u
+#define SAMPLER_SP 8u
+#define SAMPLER_DA 16u
+
+// Interface from the trivial vertex shader.
+layout (location = 1) in vec4 primary_color;
+layout (location = 2) in vec2 texcoord0;
+layout (location = 3) in vec2 texcoord1;
+layout (location = 4) in vec2 texcoord2;
+layout (location = 5) in float texcoord0_w;
+layout (location = 6) in vec4 normquat;
+layout (location = 7) in vec3 view;
+
+layout (location = 0) out vec4 color;
+
+// Texture samplers (binding 0-2), LUT texture buffers (3-5), cube view of tex0 (6).
+layout (set = 1, binding = 0) uniform sampler2D tex0;
+// For Shadow2D, RasterizerVulkan::SyncTextureUnits() binds the r32ui storage view of the shadow map
+// to binding 0. Both variables alias the same combined image sampler, and a draw reads only the one
+// that matches cfg_texture0_type.
+layout (set = 1, binding = 0) uniform usampler2D tex0_shadow;
+layout (set = 1, binding = 1) uniform sampler2D tex1;
+layout (set = 1, binding = 2) uniform sampler2D tex2;
+layout (set = 0, binding = 3) uniform samplerBuffer texture_buffer_lut_lf;
+layout (set = 0, binding = 4) uniform samplerBuffer texture_buffer_lut_rg;
+layout (set = 0, binding = 5) uniform samplerBuffer texture_buffer_lut_rgba;
+// NOTE: samplerCube tex0_cube deferred — cube/shadow texture support is a follow-up. The cube path
+// (cfg_texture0_type == 1) currently falls back to the 2D sampler so the ubershader can reuse the
+// existing texture descriptor layout (no extra cube binding/view). 2D-texture games are unaffected.
+
+// Shadow map written by shadow rendering draws. RasterizerVulkan::SyncUtilityTextures() always
+// binds something here (a null view when the draw doesn't render shadows).
+layout (set = 2, binding = 0, r32ui) uniform uimage2D shadow_buffer;
+
+// State shared between the helper
+vec4 g_rounded_primary_color;
+vec4 g_primary_fragment_color;
+vec4 g_secondary_fragment_color;
+vec4 g_combiner_buffer;
+vec4 g_next_combiner_buffer;
+vec4 g_combiner_output;
+float g_depth;
+
+vec4 g_color_results_1;
+vec4 g_color_results_2;
+vec4 g_color_results_3;
+float g_alpha_results_1;
+float g_alpha_results_2;
+float g_alpha_results_3;
+
+// Lighting scratch.
+vec3 g_normal;
+vec3 g_tangent;
+vec3 g_light_vector;
+vec3 g_spot_dir;
+vec3 g_half_vector;
+
+// Generic helpers
+vec3 quaternion_rotate(vec4 q, vec3 v) {
+    return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
+}
+
+float byteround(float x) {
+    return round(x * 255.0) * (1.0 / 255.0);
+}
+vec3 byteround(vec3 x) {
+    return round(x * 255.0) * (1.0 / 255.0);
+}
+vec4 byteround(vec4 x) {
+    return round(x * 255.0) * (1.0 / 255.0);
+}
+
+float getLod(vec2 coord) {
+    vec2 d = max(abs(dFdx(coord)), abs(dFdy(coord)));
+    return log2(max(d.x, d.y));
+}
+
+// Lighting LUT lookups.
+float LookupLightingLUT(int lut_index, int index, float delta) {
+    vec2 entry =
+        texelFetch(texture_buffer_lut_lf, lighting_lut_offset[lut_index >> 2][lut_index & 3] + index).rg;
+    return entry.r + entry.g * delta;
+}
+
+float LookupLightingLUTUnsigned(int lut_index, float pos) {
+    int index = int(clamp(floor(pos * 256.0), 0.f, 255.f));
+    float delta = pos * 256.0 - float(index);
+    return LookupLightingLUT(lut_index, index, delta);
+}
+
+float LookupLightingLUTSigned(int lut_index, float pos) {
+    int index = int(clamp(floor(pos * 128.0), -128.f, 127.f));
+    float delta = pos * 128.0 - float(index);
+    if (index < 0) index += 256;
+    return LookupLightingLUT(lut_index, index, delta);
+}
+
+// Shadow maps. Ported from FragmentModule::DefineShadowHelpers() and FragmentModule::WriteShadow()
+// in src/video_core/shader/generator/glsl_fs_shader_gen.cpp (Vulkan paths).
+uvec2 DecodeShadow(uint pixel) {
+    return uvec2(pixel >> 8, pixel & 0xFFu);
+}
+
+uint EncodeShadow(uvec2 pixel) {
+    return (pixel.x << 8) | pixel.y;
+}
+
+uint UpdateShadow(uint pixel, uint d, uint s) {
+    uvec2 ref = DecodeShadow(pixel);
+    if (d < ref.x) {
+        if (s == 0u) {
+            ref.x = d;
+        } else {
+            s = uint(float(s) / (shadow_bias_constant + shadow_bias_linear * float(d) / float(ref.x)));
+            ref.y = min(s, ref.y);
+        }
+    }
+    return EncodeShadow(ref);
+}
+
+float CompareShadow(uint pixel, uint z) {
+    uvec2 p = DecodeShadow(pixel);
+    return mix(float(p.y) * (1.0 / 255.0), 0.0, p.x <= z);
+}
+
+float mix2(vec4 s, vec2 a) {
+    vec2 t = mix(s.xy, s.zw, a.yy);
+    return mix(t.x, t.y, a.x);
+}
+
+float SampleShadow2D(ivec2 uv, uint z) {
+    if (any(bvec4(lessThan(uv, ivec2(0)), greaterThanEqual(uv, textureSize(tex0_shadow, 0)))))
+        return 1.0;
+    return CompareShadow(texelFetch(tex0_shadow, uv, 0).x, z);
+}
+
+vec4 shadowTexture(vec2 uv, float w) {
+    if ((cfg_shadow_flags & 1u) == 0u) { // perspective
+        uv /= w;
+    }
+    uint z = uint(max(0, int(min(abs(w), 1.0) * float(0xFFFFFF)) - shadow_texture_bias));
+    vec2 coord = vec2(textureSize(tex0_shadow, 0)) * uv - vec2(0.5);
+    vec2 coord_floor = floor(coord);
+    vec2 f = coord - coord_floor;
+    ivec2 i = ivec2(coord_floor);
+    vec4 s = vec4(
+        SampleShadow2D(i              , z),
+        SampleShadow2D(i + ivec2(1, 0), z),
+        SampleShadow2D(i + ivec2(0, 1), z),
+        SampleShadow2D(i + ivec2(1, 1), z));
+    return vec4(mix2(s, f));
+}
+
+void write_shadow() {
+    uint d = uint(clamp(g_depth, 0.0, 1.0) * float(0xFFFFFF));
+    uint s = uint(g_combiner_output.g * float(0xFF));
+    ivec2 image_coord = ivec2(gl_FragCoord.xy);
+    // The generator's fallback when fragment shader interlock is missing: a compare-and-swap loop.
+    uint old = imageLoad(shadow_buffer, image_coord).x;
+    uint new1;
+    uint old2;
+    do {
+        old2 = old;
+        new1 = UpdateShadow(old, d, s);
+    } while ((old = imageAtomicCompSwap(shadow_buffer, image_coord, old, new1)) != old2);
+}
+
+// Texture units.
+vec4 sampleTexUnit0() {
+    if (cfg_texture0_type == 5u) { // Disabled
+        return vec4(0.0);
+    }
+    // Border colors apply to coordinate set 0 for unit 0.
+    uint border = bitfieldExtract(cfg_tex_border, 0, 2);
+    if ((border & 1u) != 0u && (texcoord0.x < 0.0 || texcoord0.x > 1.0)) {
+        return tex_border_color[0];
+    }
+    if ((border & 2u) != 0u && (texcoord0.y < 0.0 || texcoord0.y > 1.0)) {
+        return tex_border_color[0];
+    }
+    switch (cfg_texture0_type) {
+    case 0u: // Texture2D
+        return textureLod(tex0, texcoord0,
+                          getLod(texcoord0 * vec2(textureSize(tex0, 0))) + tex_lod_bias[0]);
+    case 3u: // Projection2D
+        return textureProj(tex0, vec3(texcoord0, texcoord0_w));
+    case 1u: // TextureCube (deferred — fall back to 2D sample; cube games render this face for now)
+        return textureLod(tex0, texcoord0,
+                          getLod(texcoord0 * vec2(textureSize(tex0, 0))) + tex_lod_bias[0]);
+    case 2u: // Shadow2D
+        return shadowTexture(texcoord0, texcoord0_w);
+    default: // ShadowCube: deferred; FindUbershaderGap() keeps these draws off the ubershader
+        return vec4(1.0);
+    }
+}
+
+vec4 sampleTexUnit1() {
+    return textureLod(tex1, texcoord1,
+                      getLod(texcoord1 * vec2(textureSize(tex1, 0))) + tex_lod_bias[1]);
+}
+
+vec4 sampleTexUnit2() {
+    uint border = bitfieldExtract(cfg_tex_border, 4, 2);
+    vec2 uv = (cfg_texture2_use_coord1 != 0u) ? texcoord1 : texcoord2;
+    if ((border & 1u) != 0u && (uv.x < 0.0 || uv.x > 1.0)) {
+        return tex_border_color[2];
+    }
+    if ((border & 2u) != 0u && (uv.y < 0.0 || uv.y > 1.0)) {
+        return tex_border_color[2];
+    }
+    return textureLod(tex2, uv, getLod(uv * vec2(textureSize(tex2, 0))) + tex_lod_bias[2]);
+}
+
+vec4 sampleTexUnit3() {
+    // For now just disabled.
+    return vec4(0.0);
+}
+
+// Texture unit colors, sampled once per fragment by sample_used_textures().
+vec4 g_texcolor[4];
+
+// Fragment lighting
+bool lut_supported(uint kind, uint cfgL) {
+    switch (kind) {
+    case SAMPLER_D0: return cfgL != 1u;
+    case SAMPLER_D1: return cfgL != 0u && cfgL != 1u && cfgL != 5u;
+    case SAMPLER_SP: return cfgL != 2u && cfgL != 3u;
+    case SAMPLER_FR: return cfgL != 0u && cfgL != 2u && cfgL != 4u;
+    case SAMPLER_RR: return cfgL != 3u;
+    case SAMPLER_RG:
+    case SAMPLER_RB: return cfgL == 4u || cfgL == 5u || cfgL == 8u;
+    default: return false;
+    }
+}
+
+float lut_index_value(uint input_type, uint cfgL) {
+    switch (input_type) {
+    case 0u: return dot(g_normal, normalize(g_half_vector));        // NH
+    case 1u: return dot(normalize(view), normalize(g_half_vector)); // VH
+    case 2u: return dot(g_normal, normalize(view));                 // NV
+    case 3u: return dot(g_light_vector, g_normal);                  // LN
+    case 4u: return dot(g_light_vector, g_spot_dir);                // SP
+    case 5u: {                                                      // CP (config 7 only)
+        if (cfgL == 8u) {
+            vec3 proj = normalize(g_half_vector) - g_normal * dot(g_normal, normalize(g_half_vector));
+            return dot(proj, g_tangent);
+        }
+        return 0.0;
+    }
+    default: return 0.0;
+    }
+}
+
+// Samples a lighting LUT.
+float lut_lookup(uint lut_raw, float scale, uint sampler_index, bool two_sided, uint cfgL) {
+    uint input_type = bitfieldExtract(lut_raw, 2, 3);
+    bool abs_input = (lut_raw & 2u) != 0u;
+    float idx = lut_index_value(input_type, cfgL);
+    float value;
+    if (abs_input) {
+        idx = two_sided ? abs(idx) : max(idx, 0.0);
+        value = LookupLightingLUTUnsigned(int(sampler_index), idx);
+    } else {
+        value = LookupLightingLUTSigned(int(sampler_index), idx);
+    }
+    return scale * value;
+}
+
+void do_lighting() {
+    uint cfgL = bitfieldExtract(cfg_lighting, 11, 4);
+    uint src_num = bitfieldExtract(cfg_lighting, 1, 4);
+    uint bump_mode = bitfieldExtract(cfg_lighting, 5, 2);
+    uint bump_selector = bitfieldExtract(cfg_lighting, 7, 2);
+    bool bump_renorm = (cfg_lighting & (1u << 9)) != 0u;
+    bool do_clamp_highlights = (cfg_lighting & (1u << 10)) != 0u;
+    bool enable_primary_alpha = (cfg_lighting & (1u << 15)) != 0u;
+    bool enable_secondary_alpha = (cfg_lighting & (1u << 16)) != 0u;
+    bool enable_shadow = (cfg_lighting & (1u << 17)) != 0u;
+    bool shadow_primary = (cfg_lighting & (1u << 18)) != 0u;
+    bool shadow_secondary = (cfg_lighting & (1u << 19)) != 0u;
+    bool shadow_invert = (cfg_lighting & (1u << 20)) != 0u;
+    bool shadow_alpha = (cfg_lighting & (1u << 21)) != 0u;
+    uint shadow_selector = bitfieldExtract(cfg_lighting, 22, 2);
+
+    vec4 diffuse_sum = vec4(0.0, 0.0, 0.0, 1.0);
+    vec4 specular_sum = vec4(0.0, 0.0, 0.0, 1.0);
+
+    // Surface-local normal/tangent from the bump mode.
+    vec3 surface_normal;
+    vec3 surface_tangent;
+    if (bump_mode == 1u) { // NormalMap
+        surface_normal = 2.0 * g_texcolor[bump_selector].rgb - 1.0;
+        if (bump_renorm) {
+            surface_normal.z = sqrt(max(
+                1.0 - (surface_normal.x * surface_normal.x + surface_normal.y * surface_normal.y),
+                0.0));
+        }
+        surface_tangent = vec3(1.0, 0.0, 0.0);
+    } else if (bump_mode == 2u) { // TangentMap
+        surface_tangent = 2.0 * g_texcolor[bump_selector].rgb - 1.0;
+        surface_normal = vec3(0.0, 0.0, 1.0);
+    } else {
+        surface_normal = vec3(0.0, 0.0, 1.0);
+        surface_tangent = vec3(1.0, 0.0, 0.0);
+    }
+
+    vec4 normalized_normquat = normalize(normquat);
+    g_normal = quaternion_rotate(normalized_normquat, surface_normal);
+    g_tangent = quaternion_rotate(normalized_normquat, surface_tangent);
+
+    vec4 shadow = vec4(1.0);
+    if (enable_shadow) {
+        shadow = g_texcolor[shadow_selector];
+        if (shadow_invert) {
+            shadow = vec4(1.0) - shadow;
+        }
+    }
+
+    for (uint i = 0u; i < src_num; ++i) {
+        uint light = cfg_light[i >> 2][i & 3u];
+        uint num = bitfieldExtract(light, 0, 3);
+        bool directional = (light & (1u << 3)) != 0u;
+        bool two_sided = (light & (1u << 4)) != 0u;
+        bool dist_atten_enable = (light & (1u << 5)) != 0u;
+        bool spot_atten_enable = (light & (1u << 6)) != 0u;
+        bool geo_factor_0 = (light & (1u << 7)) != 0u;
+        bool geo_factor_1 = (light & (1u << 8)) != 0u;
+        bool light_shadow = (light & (1u << 9)) != 0u;
+        vec3 shadow_diffuse = shadow_primary && light_shadow ? shadow.rgb : vec3(1.0);
+        vec3 shadow_specular = shadow_secondary && light_shadow ? shadow.rgb : vec3(1.0);
+
+        vec3 lpos = light_src[num].position;
+        g_light_vector = directional ? lpos : lpos + view;
+        float light_distance = length(g_light_vector);
+        g_light_vector = normalize(g_light_vector);
+        g_spot_dir = light_src[num].spot_direction;
+        g_half_vector = normalize(view) + g_light_vector;
+
+        float dot_product = two_sided ? abs(dot(g_light_vector, g_normal))
+                                      : max(dot(g_light_vector, g_normal), 0.0);
+        float clamp_highlights = do_clamp_highlights ? sign(dot_product) : 1.0;
+
+        float spot_atten = 1.0;
+        if (spot_atten_enable && lut_supported(SAMPLER_SP, cfgL)) {
+            spot_atten = lut_lookup(cfg_lut_raw[LUT_SP >> 2][LUT_SP & 3], cfg_lut_scale[LUT_SP >> 2][LUT_SP & 3],
+                                    SAMPLER_SP + num, two_sided, cfgL);
+        }
+
+        float dist_atten = 1.0;
+        if (dist_atten_enable) {
+            float idx = clamp(light_src[num].dist_atten_scale * light_distance +
+                                  light_src[num].dist_atten_bias,
+                              0.0, 1.0);
+            dist_atten = LookupLightingLUTUnsigned(int(SAMPLER_DA + num), idx);
+        }
+
+        float geo_factor = 1.0;
+        if (geo_factor_0 || geo_factor_1) {
+            geo_factor = dot(g_half_vector, g_half_vector);
+            geo_factor = geo_factor == 0.0 ? 0.0 : min(dot_product / geo_factor, 1.0);
+        }
+
+        float d0 = 1.0;
+        if ((cfg_lut_raw[LUT_D0 >> 2][LUT_D0 & 3] & 1u) != 0u && lut_supported(SAMPLER_D0, cfgL)) {
+            d0 = lut_lookup(cfg_lut_raw[LUT_D0 >> 2][LUT_D0 & 3], cfg_lut_scale[LUT_D0 >> 2][LUT_D0 & 3],
+                            SAMPLER_D0, two_sided, cfgL);
+        }
+        vec3 specular_0 = d0 * light_src[num].specular_0;
+        if (geo_factor_0) specular_0 *= geo_factor;
+
+        vec3 refl_value;
+        if ((cfg_lut_raw[LUT_RR >> 2][LUT_RR & 3] & 1u) != 0u && lut_supported(SAMPLER_RR, cfgL)) {
+            refl_value.r = lut_lookup(cfg_lut_raw[LUT_RR >> 2][LUT_RR & 3], cfg_lut_scale[LUT_RR >> 2][LUT_RR & 3],
+                                      SAMPLER_RR, two_sided, cfgL);
+        } else {
+            refl_value.r = 1.0;
+        }
+        if ((cfg_lut_raw[LUT_RG >> 2][LUT_RG & 3] & 1u) != 0u && lut_supported(SAMPLER_RG, cfgL)) {
+            refl_value.g = lut_lookup(cfg_lut_raw[LUT_RG >> 2][LUT_RG & 3], cfg_lut_scale[LUT_RG >> 2][LUT_RG & 3],
+                                      SAMPLER_RG, two_sided, cfgL);
+        } else {
+            refl_value.g = refl_value.r;
+        }
+        if ((cfg_lut_raw[LUT_RB >> 2][LUT_RB & 3] & 1u) != 0u && lut_supported(SAMPLER_RB, cfgL)) {
+            refl_value.b = lut_lookup(cfg_lut_raw[LUT_RB >> 2][LUT_RB & 3], cfg_lut_scale[LUT_RB >> 2][LUT_RB & 3],
+                                      SAMPLER_RB, two_sided, cfgL);
+        } else {
+            refl_value.b = refl_value.r;
+        }
+
+        float d1 = 1.0;
+        if ((cfg_lut_raw[LUT_D1 >> 2][LUT_D1 & 3] & 1u) != 0u && lut_supported(SAMPLER_D1, cfgL)) {
+            d1 = lut_lookup(cfg_lut_raw[LUT_D1 >> 2][LUT_D1 & 3], cfg_lut_scale[LUT_D1 >> 2][LUT_D1 & 3],
+                            SAMPLER_D1, two_sided, cfgL);
+        }
+        vec3 specular_1 = d1 * refl_value * light_src[num].specular_1;
+        if (geo_factor_1) specular_1 *= geo_factor;
+
+        // Fresnel only applies on the last light slot.
+        if (i == src_num - 1u && (cfg_lut_raw[LUT_FR >> 2][LUT_FR & 3] & 1u) != 0u &&
+            lut_supported(SAMPLER_FR, cfgL)) {
+            float fr = lut_lookup(cfg_lut_raw[LUT_FR >> 2][LUT_FR & 3], cfg_lut_scale[LUT_FR >> 2][LUT_FR & 3],
+                                  SAMPLER_FR, two_sided, cfgL);
+            if (enable_primary_alpha) diffuse_sum.a = fr;
+            if (enable_secondary_alpha) specular_sum.a = fr;
+        }
+
+        diffuse_sum.rgb += ((light_src[num].diffuse * dot_product * shadow_diffuse) +
+                            light_src[num].ambient) * dist_atten * spot_atten;
+        specular_sum.rgb +=
+            (specular_0 + specular_1) * clamp_highlights * dist_atten * spot_atten * shadow_specular;
+    }
+
+    if (shadow_alpha) {
+        if (enable_primary_alpha) diffuse_sum.a *= shadow.a;
+        if (enable_secondary_alpha) specular_sum.a *= shadow.a;
+    }
+
+    diffuse_sum.rgb += lighting_global_ambient;
+    g_primary_fragment_color = clamp(diffuse_sum, vec4(0.0), vec4(1.0));
+    g_secondary_fragment_color = clamp(specular_sum, vec4(0.0), vec4(1.0));
+}
+
+// Samples each texture unit that a TEV stage or lighting reads (FSConfigUniformData::tex_used),
+// once per fragment, as the specialized generator does. Sampling inside tev_input() inlined every
+// sampler at each of its call sites, which made the shader ~3x larger and slow to compile on Turnip.
+void sample_used_textures() {
+    g_texcolor[0] = (cfg_tex_used & 1u) != 0u ? sampleTexUnit0() : vec4(0.0);
+    g_texcolor[1] = (cfg_tex_used & 2u) != 0u ? sampleTexUnit1() : vec4(0.0);
+    g_texcolor[2] = (cfg_tex_used & 4u) != 0u ? sampleTexUnit2() : vec4(0.0);
+    g_texcolor[3] = (cfg_tex_used & 8u) != 0u ? sampleTexUnit3() : vec4(0.0);
+}
+
+// TEV stages. The CPU packs each stage (Pica::Shader::FSConfigUniformData::tev has the layout), so
+// the per-fragment loop reads ready-made inputs, components and modifiers with one bitfield
+// extract each instead of decoding the PICA register fields through switches.
+vec4 tev_input(int source, int tev_index) {
+    switch (source) {
+    case TEV_PRIMARY_COLOR: return g_rounded_primary_color;
+    case TEV_PRIMARY_FRAGMENT_COLOR: return g_primary_fragment_color;
+    case TEV_SECONDARY_FRAGMENT_COLOR: return g_secondary_fragment_color;
+    case TEV_TEXTURE0: return g_texcolor[0];
+    case TEV_TEXTURE0 + 1: return g_texcolor[1];
+    case TEV_TEXTURE0 + 2: return g_texcolor[2];
+    case TEV_TEXTURE0 + 3: return g_texcolor[3];
+    case TEV_PREVIOUS_BUFFER: return g_combiner_buffer;
+    case TEV_CONSTANT: return const_color[tev_index];
+    case TEV_PREVIOUS: return g_combiner_output;
+    default: return vec4(0.0);
+    }
+}
+
+// The modifier m is 1 to keep the component, -1 for one minus it, or 0 for 0.
+vec3 tev_color_input(int index, int j) {
+    uvec4 t = cfg_tev[index];
+    vec4 v = tev_input(int(bitfieldExtract(t.x, 4 * j, 4)), index);
+    ivec3 c = ivec3(bitfieldExtract(t.y, 8 * j, 2), bitfieldExtract(t.y, 8 * j + 2, 2),
+                    bitfieldExtract(t.y, 8 * j + 4, 2));
+    float m = float(bitfieldExtract(int(t.z), 8 + 2 * j, 2));
+    return fma(vec3(v[c.x], v[c.y], v[c.z]), vec3(m), vec3(max(-m, 0.0)));
+}
+
+float tev_alpha_input(int index, int j) {
+    uvec4 t = cfg_tev[index];
+    vec4 v = tev_input(int(bitfieldExtract(t.x, 16 + 4 * j, 4)), index);
+    float m = float(bitfieldExtract(int(t.z), 14 + 2 * j, 2));
+    return fma(v[bitfieldExtract(t.y, 24 + 2 * j, 2)], m, max(-m, 0.0));
+}
+
+vec3 color_combiner(uint op) {
+    vec3 r1 = g_color_results_1.rgb;
+    vec3 r2 = g_color_results_2.rgb;
+    vec3 r3 = g_color_results_3.rgb;
+    vec3 result;
+    switch (op) {
+    case 0u: result = r1; break;                                       // Replace
+    case 1u: result = r1 * r2; break;                                  // Modulate
+    case 2u: result = r1 + r2; break;                                  // Add
+    case 3u: result = r1 + r2 - vec3(0.5); break;                      // AddSigned
+    case 4u: result = mix(r2, r1, r3); break;                          // Lerp
+    case 5u: result = r1 - r2; break;                                  // Subtract
+    case 8u: result = fma(r1, r2, r3); break;                          // MultiplyThenAdd
+    case 9u: result = min(r1 + r2, vec3(1.0)) * r3; break;             // AddThenMultiply
+    case 6u:                                                           // Dot3_RGB
+    case 7u: result = vec3(dot(r1 - vec3(0.5), r2 - vec3(0.5)) * 4.0); break; // Dot3_RGBA
+    default: result = vec3(0.0); break;
+    }
+    return clamp(result, vec3(0.0), vec3(1.0));
+}
+
+float alpha_combiner(uint op) {
+    float r1 = g_alpha_results_1;
+    float r2 = g_alpha_results_2;
+    float r3 = g_alpha_results_3;
+    float result;
+    switch (op) {
+    case 0u: result = r1; break;
+    case 1u: result = r1 * r2; break;
+    case 2u: result = r1 + r2; break;
+    case 3u: result = r1 + r2 - 0.5; break;
+    case 4u: result = mix(r2, r1, r3); break;
+    case 5u: result = r1 - r2; break;
+    case 8u: result = fma(r1, r2, r3); break;
+    case 9u: result = min(r1 + r2, 1.0) * r3; break;
+    default: result = 0.0; break;
+    }
+    return clamp(result, 0.0, 1.0);
+}
+
+void write_tev_stage(int index) {
+    uvec4 t = cfg_tev[index];
+    int flags = int(bitfieldExtract(t.z, 0, 4));
+    if ((flags & TEV_ACTIVE) != 0) {
+        uint color_inputs = bitfieldExtract(t.z, 20, 2);
+        g_color_results_1.rgb = tev_color_input(index, 0);
+        if (color_inputs > 1u) {
+            g_color_results_2.rgb = tev_color_input(index, 1);
+        }
+        if (color_inputs > 2u) {
+            g_color_results_3.rgb = tev_color_input(index, 2);
+        }
+        vec3 color_output = byteround(color_combiner(bitfieldExtract(t.x, 12, 4)));
+
+        float alpha_output;
+        if ((flags & TEV_DOT3_RGBA) != 0) { // Dot3_RGBA spills into alpha
+            alpha_output = color_output[0];
+        } else {
+            uint alpha_inputs = bitfieldExtract(t.z, 22, 2);
+            g_alpha_results_1 = tev_alpha_input(index, 0);
+            if (alpha_inputs > 1u) {
+                g_alpha_results_2 = tev_alpha_input(index, 1);
+            }
+            if (alpha_inputs > 2u) {
+                g_alpha_results_3 = tev_alpha_input(index, 2);
+            }
+            alpha_output = byteround(alpha_combiner(bitfieldExtract(t.x, 28, 4)));
+        }
+
+        g_combiner_output =
+            vec4(clamp(color_output * float(1u << bitfieldExtract(t.z, 4, 2)), vec3(0.0), vec3(1.0)),
+                 clamp(alpha_output * float(1u << bitfieldExtract(t.z, 6, 2)), 0.0, 1.0));
+    }
+
+    g_combiner_buffer = g_next_combiner_buffer;
+    if ((flags & TEV_BUFFER_COLOR) != 0) {
+        g_next_combiner_buffer.rgb = g_combiner_output.rgb;
+    }
+    if ((flags & TEV_BUFFER_ALPHA) != 0) {
+        g_next_combiner_buffer.a = g_combiner_output.a;
+    }
+}
+
+// main
+void main() {
+    g_rounded_primary_color = byteround(primary_color);
+    g_primary_fragment_color = vec4(0.0);
+    g_secondary_fragment_color = vec4(0.0);
+
+    if (cfg_alpha_test_func == 0u) { // Never -> always fail
+        discard;
+    }
+
+    // Scissor.
+    if (cfg_scissor_mode != 0u) { // not Disabled
+        bool inside = gl_FragCoord.x >= float(scissor_x1) && gl_FragCoord.y >= float(scissor_y1) &&
+                      gl_FragCoord.x < float(scissor_x2) && gl_FragCoord.y < float(scissor_y2);
+        // Include (3) keeps only pixels inside; Exclude (1) keeps only outside.
+        if (cfg_scissor_mode == 3u ? !inside : inside) {
+            discard;
+        }
+    }
+
+    // Depth.
+    // Vulkan uses a 0..1 depth range (Profile::has_minus_one_to_one_range is false).
+    float z_over_w = -gl_FragCoord.z;
+    g_depth = z_over_w * depth_scale + depth_offset;
+    if (cfg_depthmap_enable == 1u) { // W-buffering
+        g_depth /= gl_FragCoord.w;
+    }
+
+    sample_used_textures();
+    if ((cfg_lighting & 1u) != 0u) {
+        do_lighting();
+    }
+
+    g_combiner_buffer = vec4(0.0);
+    g_next_combiner_buffer = tev_combiner_buffer_color;
+    g_combiner_output = vec4(0.0);
+    g_color_results_1 = vec4(0.0);
+    g_color_results_2 = vec4(0.0);
+    g_color_results_3 = vec4(0.0);
+    g_alpha_results_1 = 0.0;
+    g_alpha_results_2 = 0.0;
+    g_alpha_results_3 = 0.0;
+
+    [[dont_unroll]] for (int i = 0; i < NUM_TEV_STAGES; ++i) {
+        write_tev_stage(i);
+    }
+
+    // Alpha test.
+    int a = int(g_combiner_output.a * 255.0);
+    bool fail = false;
+    switch (cfg_alpha_test_func) {
+    case 2u: fail = (a != alphatest_ref); break; // Equal
+    case 3u: fail = (a == alphatest_ref); break; // NotEqual
+    case 4u: fail = (a >= alphatest_ref); break; // LessThan
+    case 5u: fail = (a > alphatest_ref); break;  // LessThanOrEqual
+    case 6u: fail = (a <= alphatest_ref); break; // GreaterThan
+    case 7u: fail = (a < alphatest_ref); break;  // GreaterThanOrEqual
+    default: fail = false; break;                // Always
+    }
+    if (fail) {
+        discard;
+    }
+
+    // Fog.
+    if (cfg_fog_mode == 5u) { // Fog
+        float fog_index = (cfg_fog_flip != 0u) ? (1.0 - g_depth) * 128.0 : g_depth * 128.0;
+        float fog_i = clamp(floor(fog_index), 0.0, 127.0);
+        float fog_f = fog_index - fog_i;
+        vec2 fog_lut_entry = texelFetch(texture_buffer_lut_lf, int(fog_i) + fog_lut_offset).rg;
+        float fog_factor = clamp(fog_lut_entry.r + fog_lut_entry.g * fog_f, 0.0, 1.0);
+        g_combiner_output.rgb = mix(fog_color.rgb, g_combiner_output.rgb, fog_factor);
+    }
+    if (cfg_fog_mode == 7u) { // Gas: unimplemented, output a transparent pixel like upstream
+        gl_FragDepth = g_depth;
+        color = vec4(0.0);
+        return;
+    }
+
+    if ((cfg_shadow_flags & 2u) != 0u) { // shadow rendering: no attachments, only shadow_buffer
+        write_shadow();
+        gl_FragDepth = gl_FragCoord.z;
+        color = vec4(0.0);
+        return;
+    }
+
+    gl_FragDepth = g_depth;
+    g_combiner_output = byteround(g_combiner_output);
+    color = g_combiner_output;
+}

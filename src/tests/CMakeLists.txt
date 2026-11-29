@@ -1,11 +1,14 @@
 add_executable(tests
     common/bit_field.cpp
+    common/fastmem_util.h
     common/file_util.cpp
+    common/host_memory.cpp
     common/param_package.cpp
     common/slot_vector.cpp
     core/core_timing.cpp
     core/file_sys/path_parser.cpp
     core/hle/kernel/hle_ipc.cpp
+    core/memory/fastmem.cpp
     core/memory/memory.cpp
     core/memory/vm_manager.cpp
     precompiled_headers.h
@@ -14,8 +17,11 @@ add_executable(tests
     audio_core/lle/lle.cpp
     audio_core/audio_fixures.h
     audio_core/decoder_tests.cpp
+    video_core/glsl_shader_decompiler.cpp
     video_core/pica_types.cpp
     video_core/shader.cpp
+    video_core/ubershader_config.cpp
+    video_core/vertex_threads.cpp
     audio_core/merryhime_3ds_audio/merry_audio/merry_audio.cpp
     audio_core/merryhime_3ds_audio/merry_audio/merry_audio.h
     audio_core/merryhime_3ds_audio/merry_audio/service_fixture.cpp
@@ -30,11 +36,21 @@ if (BSD STREQUAL "NetBSD")
     disable_pax_mprotect(tests)
 endif()
 
+if (("x86_64" IN_LIST ARCHITECTURE OR "arm64" IN_LIST ARCHITECTURE) AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(tests PRIVATE core/arm/fastmem_signal.cpp)
+    target_link_libraries(tests PRIVATE dynarmic)
+endif()
+
 target_link_libraries(tests PRIVATE citra_common citra_core video_core audio_core)
 target_link_libraries(tests PRIVATE ${PLATFORM_LIBRARIES} catch2 nihstro-headers Threads::Threads)
 
 if (ENABLE_LIBRETRO)
-    target_link_libraries(tests PRIVATE $<TARGET_OBJECTS:citra_libretro_common>)
+    target_sources(tests PRIVATE citra_libretro/video_views.cpp)
+    target_link_libraries(tests PRIVATE $<TARGET_OBJECTS:citra_libretro_common> libretro)
+    if (ENABLE_OPENGL)
+        # citra_libretro/emu_window/libretro_window.h includes the GL headers.
+        target_link_libraries(tests PRIVATE glad)
+    endif()
 endif()
 
 add_test(NAME tests COMMAND tests)

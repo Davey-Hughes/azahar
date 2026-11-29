@@ -20,7 +20,10 @@ constexpr u32 SPIRV_VERSION_1_3 = 0x00010300;
 FragmentModule::FragmentModule(const FSConfig& config_, const Profile& profile_)
     : Sirit::Module{SPIRV_VERSION_1_3}, config{config_}, profile{profile_},
       use_fragment_shader_barycentric{profile.has_fragment_shader_barycentric &&
-                                      config.lighting.enable} {
+                                      config.lighting.enable},
+      use_light_loop{config.lighting.enable && config.lighting.loop_form},
+      use_uniform_fog{config.texture.fog_uniform != 0},
+      use_uniform_combiner_buffer{config.texture.combiner_buffer_uniform != 0} {
     config.ApplyProfile(profile_);
     DefineArithmeticTypes();
     DefineUniformStructs();
@@ -35,6 +38,15 @@ FragmentModule::~FragmentModule() = default;
 
 void FragmentModule::Generate() {
     AddLabel(OpLabel());
+    if (use_light_loop) {
+        // Function variables must be declared in the first block.
+        light_i_var = AddLocalVariable(TypePointer(spv::StorageClass::Function, i32_id),
+                                       spv::StorageClass::Function);
+        light_diffuse_var = AddLocalVariable(
+            TypePointer(spv::StorageClass::Function, vec_ids.Get(4)), spv::StorageClass::Function);
+        light_specular_var = AddLocalVariable(
+            TypePointer(spv::StorageClass::Function, vec_ids.Get(4)), spv::StorageClass::Function);
+    }
 
     rounded_primary_color = Byteround(OpLoad(vec_ids.Get(4), primary_color_id), 4);
     primary_fragment_color = ConstF32(0.f, 0.f, 0.f, 0.f);
@@ -55,8 +67,12 @@ void FragmentModule::Generate() {
     WriteLighting();
 
     combiner_buffer = ConstF32(0.f, 0.f, 0.f, 0.f);
-    next_combiner_buffer = GetShaderDataMember(vec_ids.Get(4), ConstS32(26));
+    next_combiner_buffer = GetShaderDataMember(vec_ids.Get(4), DataMember(26));
     combiner_output = ConstF32(0.f, 0.f, 0.f, 0.f);
+    if (use_uniform_combiner_buffer) {
+        combiner_buffer_input = GetShaderDataMember(
+            i32_id, ConstS32(static_cast<s32>(combiner_buffer_input_member)));
+    }
 
     // Write shader bytecode to emulate PICA TEV stages
     for (u32 index = 0; index < config.texture.tev_stages.size(); ++index) {
@@ -66,6 +82,9 @@ void FragmentModule::Generate() {
     WriteAlphaTestCondition(config.framebuffer.alpha_test_func);
 
     // Emulate the fog
+    if (use_uniform_fog) {
+        WriteUniformFog();
+    }
     switch (config.texture.fog_mode) {
     case TexturingRegs::FogMode::Fog:
         WriteFog();
@@ -113,15 +132,17 @@ void FragmentModule::WriteDepth() {
     const Id gl_frag_coord_z{
         OpLoad(f32_id, OpAccessChain(input_pointer_id, gl_frag_coord_id, ConstU32(2u)))};
     const Id z_over_w{OpFNegate(f32_id, gl_frag_coord_z)};
-    const Id depth_scale{GetShaderDataMember(f32_id, ConstS32(2))};
-    const Id depth_offset{GetShaderDataMember(f32_id, ConstS32(3))};
+    const Id depth_scale{GetShaderDataMember(f32_id, DataMember(2))};
+    const Id depth_offset{GetShaderDataMember(f32_id, DataMember(3))};
     depth = OpFma(f32_id, z_over_w, depth_scale, depth_offset);
     if (config.framebuffer.depthmap_enable == Pica::RasterizerRegs::DepthBuffering::WBuffering) {
         const Id gl_frag_coord_w{
             OpLoad(f32_id, OpAccessChain(input_pointer_id, gl_frag_coord_id, ConstU32(3u)))};
         depth = OpFDiv(f32_id, depth, gl_frag_coord_w);
     }
-    OpStore(gl_frag_depth_id, depth);
+    if (config.framebuffer.WritesDepth(profile)) {
+        OpStore(gl_frag_depth_id, depth);
+    }
 }
 
 void FragmentModule::WriteScissor() {
@@ -132,13 +153,13 @@ void FragmentModule::WriteScissor() {
     const Id gl_frag_coord{OpLoad(vec_ids.Get(4), gl_frag_coord_id)};
     const Id gl_frag_coord_xy{OpVectorShuffle(vec_ids.Get(2), gl_frag_coord, gl_frag_coord, 0, 1)};
 
-    const Id scissor_x1{GetShaderDataMember(i32_id, ConstS32(6))};
-    const Id scissor_y1{GetShaderDataMember(i32_id, ConstS32(7))};
+    const Id scissor_x1{GetShaderDataMember(i32_id, DataMember(6))};
+    const Id scissor_y1{GetShaderDataMember(i32_id, DataMember(7))};
     const Id scissor_1{OpCompositeConstruct(vec_ids.Get(2), OpConvertSToF(f32_id, scissor_x1),
                                             OpConvertSToF(f32_id, scissor_y1))};
 
-    const Id scissor_x2{GetShaderDataMember(i32_id, ConstS32(8))};
-    const Id scissor_y2{GetShaderDataMember(i32_id, ConstS32(9))};
+    const Id scissor_x2{GetShaderDataMember(i32_id, DataMember(8))};
+    const Id scissor_y2{GetShaderDataMember(i32_id, DataMember(9))};
     const Id scissor_2{OpCompositeConstruct(vec_ids.Get(2), OpConvertSToF(f32_id, scissor_x2),
                                             OpConvertSToF(f32_id, scissor_y2))};
 
@@ -169,11 +190,46 @@ void FragmentModule::WriteFog() {
     } else {
         fog_index = OpFMul(f32_id, depth, ConstF32(128.f));
     }
+    ApplyFog(fog_index);
+}
 
+void FragmentModule::WriteUniformFog() {
+    // FSConfig::MakeRuntimeStateKey() left fog_mode and fog_flip out of the key.
+    const Id fog_flags{GetShaderDataMember(i32_id, ConstS32(static_cast<s32>(fog_flags_member)))};
+    const Id fog_on{
+        OpINotEqual(bool_id, OpBitwiseAnd(i32_id, fog_flags, ConstS32(1)), ConstS32(0))};
+    if (!Sirit::ValidId(texture_buffer_lut_lf)) {
+        // Outside the branch, so the load dominates any later use.
+        texture_buffer_lut_lf = OpLoad(image_buffer_id, texture_buffer_lut_lf_id);
+    }
+    const Id unfogged{combiner_output};
+    const Id fog_label{OpLabel()};
+    const Id no_fog_label{OpLabel()};
+    const Id end_label{OpLabel()};
+    OpSelectionMerge(end_label, spv::SelectionControlMask::MaskNone);
+    OpBranchConditional(fog_on, fog_label, no_fog_label);
+
+    AddLabel(fog_label);
+    const Id flip{OpINotEqual(bool_id, OpBitwiseAnd(i32_id, fog_flags, ConstS32(2)), ConstS32(0))};
+    const Id flipped_index{
+        OpFMul(f32_id, OpFSub(f32_id, ConstF32(1.f), depth), ConstF32(128.f))};
+    const Id index{OpFMul(f32_id, depth, ConstF32(128.f))};
+    ApplyFog(OpSelect(f32_id, flip, flipped_index, index));
+    const Id fogged{combiner_output};
+    OpBranch(end_label);
+
+    AddLabel(no_fog_label);
+    OpBranch(end_label);
+
+    AddLabel(end_label);
+    combiner_output = OpPhi(vec_ids.Get(4), fogged, fog_label, unfogged, no_fog_label);
+}
+
+void FragmentModule::ApplyFog(Id fog_index) {
     // Generate clamped fog factor from LUT for given fog index
     const Id fog_i{OpFClamp(f32_id, OpFloor(f32_id, fog_index), ConstF32(0.f), ConstF32(127.f))};
     const Id fog_f{OpFSub(f32_id, fog_index, fog_i)};
-    const Id fog_lut_offset{GetShaderDataMember(i32_id, ConstS32(10))};
+    const Id fog_lut_offset{GetShaderDataMember(i32_id, DataMember(10))};
     const Id coord{OpIAdd(i32_id, OpConvertFToS(i32_id, fog_i), fog_lut_offset)};
     if (!Sirit::ValidId(texture_buffer_lut_lf)) {
         texture_buffer_lut_lf = OpLoad(image_buffer_id, texture_buffer_lut_lf_id);
@@ -187,7 +243,7 @@ void FragmentModule::WriteFog() {
     // Blend the fog
     const Id tex_env_rgb{
         OpVectorShuffle(vec_ids.Get(3), combiner_output, combiner_output, 0, 1, 2)};
-    const Id fog_color{GetShaderDataMember(vec_ids.Get(3), ConstS32(19))};
+    const Id fog_color{GetShaderDataMember(vec_ids.Get(3), DataMember(19))};
     const Id fog_factor_rgb{
         OpCompositeConstruct(vec_ids.Get(3), fog_factor, fog_factor, fog_factor)};
     const Id fog_result{OpFMix(vec_ids.Get(3), fog_color, tex_env_rgb, fog_factor_rgb)};
@@ -355,8 +411,7 @@ void FragmentModule::WriteLighting() {
 
     // Samples the specified lookup table for specular lighting
     const Id view{OpLoad(vec_ids.Get(3), view_id)};
-    const auto get_lut_value = [&](LightingRegs::LightingSampler sampler, u32 light_num,
-                                   LightingRegs::LightingLutInput input, bool abs) -> Id {
+    const auto lut_input_index = [&](LightingRegs::LightingLutInput input) -> Id {
         Id index{};
         switch (input) {
         case LightingRegs::LightingLutInput::NH:
@@ -401,7 +456,11 @@ void FragmentModule::WriteLighting() {
             index = ConstF32(0.f);
             break;
         }
-
+        return index;
+    };
+    const auto get_lut_value = [&](LightingRegs::LightingSampler sampler, u32 light_num,
+                                   LightingRegs::LightingLutInput input, bool abs) -> Id {
+        Id index{lut_input_index(input)};
         const Id sampler_index{ConstU32(static_cast<u32>(sampler))};
         if (abs) {
             // LUT index is in the range of (0.0, 1.0)
@@ -415,15 +474,297 @@ void FragmentModule::WriteLighting() {
         }
     };
 
+    if (use_light_loop) {
+        // One loop over the enabled lights. Iteration k reads light_src[k]: its light data and,
+        // in its padding (RasterizerAccelerated::SyncLightLoopInfo()), loop_info = Light flags
+        // (bits 3-9), entry 0 also the light count (bits 16-19), then the spot and distance
+        // attenuation LUT offsets. The key (LightConfig::MakeLoopKey()) keeps, per flag, whether
+        // it is on for any / all lights, and only has the identity light permutation.
+        if (!Sirit::ValidId(texture_buffer_lut_lf)) {
+            // Loaded here so the load dominates every lookup inside the loop.
+            texture_buffer_lut_lf = OpLoad(image_buffer_id, texture_buffer_lut_lf_id);
+        }
+        enum class Tri { Off, On, Mixed };
+        const auto tri = [&](u32 bit) {
+            const bool any_on = (lighting.lights[0].raw >> bit) & 1;
+            const bool all_on = (lighting.lights[1].raw >> bit) & 1;
+            return all_on ? Tri::On : (any_on ? Tri::Mixed : Tri::Off);
+        };
+        const Id vec3{vec_ids.Get(3)};
+        const Id vec4{vec_ids.Get(4)};
+        const auto lookup_at = [&](Id lut_offset, Id pos) -> Id { // unsigned input, 256 entries
+            const Id pos_floor{OpFloor(f32_id, OpFMul(f32_id, pos, ConstF32(256.f)))};
+            const Id index{
+                OpConvertFToS(i32_id, OpFClamp(f32_id, pos_floor, ConstF32(0.f), ConstF32(255.f)))};
+            const Id delta{
+                OpFma(f32_id, pos, ConstF32(256.f), OpFNegate(f32_id, OpConvertSToF(f32_id, index)))};
+            const Id entry{OpImageFetch(vec4, texture_buffer_lut_lf, OpIAdd(i32_id, lut_offset, index))};
+            return OpFma(f32_id, OpCompositeExtract(f32_id, entry, 1), delta,
+                         OpCompositeExtract(f32_id, entry, 0));
+        };
+        const auto lookup_signed_at = [&](Id lut_offset, Id pos) -> Id {
+            const Id pos_floor{OpFloor(f32_id, OpFMul(f32_id, pos, ConstF32(128.f)))};
+            const Id index{OpConvertFToS(
+                i32_id, OpFClamp(f32_id, pos_floor, ConstF32(-128.f), ConstF32(127.f)))};
+            const Id delta{
+                OpFma(f32_id, pos, ConstF32(128.f), OpFNegate(f32_id, OpConvertSToF(f32_id, index)))};
+            const Id increment{OpSelect(i32_id, OpSLessThan(bool_id, index, ConstS32(0)),
+                                        ConstS32(256), ConstS32(0))};
+            const Id entry{OpImageFetch(vec4, texture_buffer_lut_lf,
+                                        OpIAdd(i32_id, lut_offset, OpIAdd(i32_id, index, increment)))};
+            return OpFma(f32_id, OpCompositeExtract(f32_id, entry, 1), delta,
+                         OpCompositeExtract(f32_id, entry, 0));
+        };
+
+        OpStore(light_diffuse_var, diffuse_sum);
+        OpStore(light_specular_var, specular_sum);
+        const Id light_count{OpBitwiseAnd(
+            i32_id,
+            OpShiftRightArithmetic(i32_id,
+                                   GetShaderDataMember(i32_id, DataMember(24), ConstS32(0),
+                                                       ConstS32(8)),
+                                   ConstS32(16)),
+            ConstS32(0xF))};
+        // light_i_var holds the lights still to do, one bit per light. A bitmask walk hides the
+        // trip count: the stock Adreno compiler copies a counted loop's body ~4x despite
+        // DontUnroll, this one ~2x (session 24).
+        OpStore(light_i_var, OpISub(i32_id, OpShiftLeftLogical(i32_id, ConstS32(1), light_count),
+                                    ConstS32(1)));
+        const Id normalized_view{OpNormalize(vec3, view)};
+        const Id shadow_rgb{OpVectorShuffle(vec3, shadow, shadow, 0, 1, 2)};
+        const Tri directional{tri(3)}, two_sided{tri(4)}, dist_on{tri(5)}, spot_on{tri(6)},
+            geo_0{tri(7)}, geo_1{tri(8)}, shadow_on{tri(9)};
+
+        // Loop-form keys have the identity light permutation (LightConfig::MakeLoopKey()), so the
+        // k-th light is slot k: one index for its loop info and its light data. Callers mask the
+        // index to 3 bits so the compiler sees it's small (a single 16-bit multiply).
+        const auto info_member = [&](Id index, s32 component) {
+            return GetShaderDataMember(i32_id, DataMember(24), index, ConstS32(8 + component));
+        };
+        const auto light_member = [&](Id index, s32 member) -> Id {
+            const Id member_type = member < 6 ? vec3 : f32_id;
+            return GetShaderDataMember(member_type, DataMember(24), index, ConstS32(member));
+        };
+        const auto flag = [&](Id info, u32 bit) {
+            return OpINotEqual(bool_id, OpBitwiseAnd(i32_id, info, ConstS32(1 << bit)),
+                               ConstS32(0));
+        };
+        // Exact per-light choice (an arithmetic blend v + f * (s - v) is off by rounding).
+        const auto select_if = [&](Id info, Id type, u32 bit, Id when_set, Id otherwise) -> Id {
+            const Id cond{flag(info, bit)};
+            const Id cond_v{type.value == vec3.value
+                                ? OpCompositeConstruct(bvec_ids.Get(3), cond, cond, cond)
+                                : cond};
+            return OpSelect(type, cond_v, when_set, otherwise);
+        };
+        const auto abs_or_max = [&](Id info, Id x) -> Id {
+            switch (two_sided) {
+            case Tri::On:
+                return OpFAbs(f32_id, x);
+            case Tri::Off:
+                return OpFMax(f32_id, x, ConstF32(0.f));
+            default:
+                return OpSelect(f32_id, flag(info, 4), OpFAbs(f32_id, x),
+                                OpFMax(f32_id, x, ConstF32(0.f)));
+            }
+        };
+        const auto lut_value = [&](Id info, LightingRegs::LightingSampler sampler,
+                                   LightingRegs::LightingLutInput input, bool abs) -> Id {
+            Id index{lut_input_index(input)};
+            const Id sampler_index{ConstU32(static_cast<u32>(sampler))};
+            if (abs) {
+                return lookup_lighting_lut_unsigned(sampler_index, abs_or_max(info, index));
+            }
+            return lookup_lighting_lut_signed(sampler_index, index);
+        };
+        // Multiplies v by factor where the flag holds (Tri) / is set for this light (Mixed).
+        const auto apply_if = [&](Id info, Tri t, u32 bit, Id type, Id v, auto&& scaled) -> Id {
+            if (t == Tri::Off) {
+                return v;
+            }
+            const Id s{scaled()};
+            if (t == Tri::On) {
+                return s;
+            }
+            return select_if(info, type, bit, s, v);
+        };
+        // Sets light_vector, spot_dir and half_vector for the light; returns its distance.
+        const auto set_light_vectors = [&](Id index, Id info) -> Id {
+            const Id light_position{light_member(index, 4)};
+            switch (directional) {
+            case Tri::On:
+                light_vector = light_position;
+                break;
+            case Tri::Off:
+                light_vector = OpFAdd(vec3, light_position, view);
+                break;
+            default:
+                light_vector = select_if(info, vec3, 3, light_position,
+                                         OpFAdd(vec3, light_position, view));
+                break;
+            }
+            const Id distance{OpLength(f32_id, light_vector)};
+            light_vector = OpNormalize(vec3, light_vector);
+            spot_dir = light_member(index, 5);
+            half_vector = OpFAdd(vec3, normalized_view, light_vector);
+            return distance;
+        };
+        const auto global_lut = [&](Id info, const LutConfig& lut,
+                                    LightingRegs::LightingSampler sampler, Id otherwise) -> Id {
+            if (!lut.enable || !LightingRegs::IsLightingSamplerSupported(lighting.config, sampler)) {
+                return otherwise;
+            }
+            return OpFMul(f32_id, ConstF32(lut.GetScale()),
+                          lut_value(info, sampler, lut.type, lut.abs_input));
+        };
+        // One light's diffuse and specular contribution (rgb, alpha 0). Straight-line code: a
+        // mixed flag picks its result with a select, so the loop body is one block; branches cost
+        // ir3 an address-register reload per block and leave the lookups' latency unfilled.
+        const auto emit_light = [&](Id index) -> std::pair<Id, Id> {
+            const Id info{info_member(index, 0)};
+            const Id light_distance{set_light_vectors(index, info)};
+            const Id dot_product{abs_or_max(info, OpDot(f32_id, light_vector, normal))};
+            const Id clamp_highlights{lighting.clamp_highlights ? OpFSign(f32_id, dot_product)
+                                                                : ConstF32(1.f)};
+
+            Id spot_atten{ConstF32(1.f)};
+            if (spot_on != Tri::Off &&
+                LightingRegs::IsLightingSamplerSupported(
+                    lighting.config, LightingRegs::LightingSampler::SpotlightAttenuation)) {
+                const Id input{lut_input_index(lighting.lut_sp.type)};
+                const Id offset{info_member(index, 1)};
+                const Id value{lighting.lut_sp.abs_input
+                                   ? lookup_at(offset, abs_or_max(info, input))
+                                   : lookup_signed_at(offset, input)};
+                spot_atten = OpFMul(f32_id, ConstF32(lighting.lut_sp.GetScale()), value);
+                if (spot_on == Tri::Mixed) {
+                    spot_atten = OpSelect(f32_id, flag(info, 6), spot_atten, ConstF32(1.f));
+                }
+            }
+
+            Id dist_atten{ConstF32(1.f)};
+            if (dist_on != Tri::Off) {
+                const Id input{OpFma(f32_id, light_member(index, 7), light_distance,
+                                     light_member(index, 6))};
+                dist_atten = lookup_at(info_member(index, 2),
+                                       OpFClamp(f32_id, input, ConstF32(0.f), ConstF32(1.f)));
+                if (dist_on == Tri::Mixed) {
+                    dist_atten = OpSelect(f32_id, flag(info, 5), dist_atten, ConstF32(1.f));
+                }
+            }
+
+            Id geo_factor{ConstF32(1.f)};
+            if (geo_0 != Tri::Off || geo_1 != Tri::Off) {
+                const Id geo_dot{OpDot(f32_id, half_vector, half_vector)};
+                geo_factor = OpSelect(
+                    f32_id, OpFOrdEqual(bool_id, geo_dot, ConstF32(0.f)), ConstF32(0.f),
+                    OpFMin(f32_id, OpFDiv(f32_id, dot_product, geo_dot), ConstF32(1.f)));
+            }
+
+            const Id d0_lut_value{global_lut(info, lighting.lut_d0,
+                                             LightingRegs::LightingSampler::Distribution0,
+                                             ConstF32(1.f))};
+            Id specular_0{OpVectorTimesScalar(vec3, light_member(index, 0), d0_lut_value)};
+            specular_0 = apply_if(info, geo_0, 7, vec3, specular_0,
+                                  [&] { return OpVectorTimesScalar(vec3, specular_0, geo_factor); });
+            const Id refl_value_r{global_lut(info, lighting.lut_rr,
+                                             LightingRegs::LightingSampler::ReflectRed,
+                                             ConstF32(1.f))};
+            const Id refl_value_g{global_lut(info, lighting.lut_rg,
+                                             LightingRegs::LightingSampler::ReflectGreen,
+                                             refl_value_r)};
+            const Id refl_value_b{global_lut(info, lighting.lut_rb,
+                                             LightingRegs::LightingSampler::ReflectBlue,
+                                             refl_value_r)};
+            const Id d1_lut_value{global_lut(info, lighting.lut_d1,
+                                             LightingRegs::LightingSampler::Distribution1,
+                                             ConstF32(1.f))};
+            const Id refl_value{
+                OpCompositeConstruct(vec3, refl_value_r, refl_value_g, refl_value_b)};
+            Id specular_1{OpFMul(vec3, OpVectorTimesScalar(vec3, refl_value, d1_lut_value),
+                                 light_member(index, 1))};
+            specular_1 = apply_if(info, geo_1, 8, vec3, specular_1,
+                                  [&] { return OpVectorTimesScalar(vec3, specular_1, geo_factor); });
+
+            Id diffuse_mul_dot{OpVectorTimesScalar(vec3, light_member(index, 2), dot_product)};
+            if (lighting.shadow_primary) {
+                diffuse_mul_dot = apply_if(info, shadow_on, 9, vec3, diffuse_mul_dot,
+                                           [&] { return OpFMul(vec3, diffuse_mul_dot, shadow_rgb); });
+            }
+            Id diffuse_rgb{OpFAdd(vec3, diffuse_mul_dot, light_member(index, 3))};
+            diffuse_rgb = OpVectorTimesScalar(vec3, diffuse_rgb, dist_atten);
+            diffuse_rgb = OpVectorTimesScalar(vec3, diffuse_rgb, spot_atten);
+            Id specular_rgb{OpVectorTimesScalar(vec3, OpFAdd(vec3, specular_0, specular_1),
+                                                clamp_highlights)};
+            specular_rgb = OpVectorTimesScalar(vec3, specular_rgb, dist_atten);
+            specular_rgb = OpVectorTimesScalar(vec3, specular_rgb, spot_atten);
+            if (lighting.shadow_secondary) {
+                specular_rgb = apply_if(info, shadow_on, 9, vec3, specular_rgb,
+                                        [&] { return OpFMul(vec3, specular_rgb, shadow_rgb); });
+            }
+            return {PadVectorF32(diffuse_rgb, vec4, 0.f), PadVectorF32(specular_rgb, vec4, 0.f)};
+        };
+
+        const Id loop_header{OpLabel()};
+        const Id loop_body{OpLabel()};
+        const Id loop_continue{OpLabel()};
+        const Id loop_merge{OpLabel()};
+        OpBranch(loop_header);
+        AddLabel(loop_header);
+        const Id i{OpLoad(i32_id, light_i_var)};
+        const Id in_range{OpINotEqual(bool_id, i, ConstS32(0))};
+        OpLoopMerge(loop_merge, loop_continue, spv::LoopControlMask::DontUnroll);
+        OpBranchConditional(in_range, loop_body, loop_merge);
+        AddLabel(loop_body);
+
+        // One light per iteration: two (tried in session 23) cut ~7% of the executed cycles for
+        // even light counts, cost more for odd ones and ~30% more compile work.
+        const Id light_index{OpFindILsb(i32_id, i)};
+        const auto [diffuse, specular] = emit_light(OpBitwiseAnd(i32_id, light_index, ConstS32(7)));
+        const Id diffuse_acc{OpFAdd(vec4, OpLoad(vec4, light_diffuse_var), diffuse)};
+        const Id specular_acc{OpFAdd(vec4, OpLoad(vec4, light_specular_var), specular)};
+        OpStore(light_diffuse_var, diffuse_acc);
+        OpStore(light_specular_var, specular_acc);
+        OpBranch(loop_continue);
+
+        AddLabel(loop_continue);
+        OpStore(light_i_var, OpBitwiseAnd(i32_id, i, OpISub(i32_id, i, ConstS32(1))));
+        OpBranch(loop_header);
+
+        AddLabel(loop_merge);
+        diffuse_sum = OpLoad(vec4, light_diffuse_var);
+        specular_sum = OpLoad(vec4, light_specular_var);
+
+        // Fresnel: only the last light applies it, as the alpha of the sums (the lights add 0 to
+        // alpha), so it's computed once after the loop from the last light's vectors.
+        if (lighting.lut_fr.enable &&
+            LightingRegs::IsLightingSamplerSupported(lighting.config,
+                                                     LightingRegs::LightingSampler::Fresnel) &&
+            (lighting.enable_primary_alpha || lighting.enable_secondary_alpha)) {
+            const Id last{OpBitwiseAnd(i32_id, OpISub(i32_id, light_count, ConstS32(1)),
+                                       ConstS32(7))};
+            const Id info{info_member(last, 0)};
+            set_light_vectors(last, info);
+            const Id fresnel{OpFMul(f32_id, ConstF32(lighting.lut_fr.GetScale()),
+                                    lut_value(info, LightingRegs::LightingSampler::Fresnel,
+                                              lighting.lut_fr.type, lighting.lut_fr.abs_input))};
+            if (lighting.enable_primary_alpha) {
+                diffuse_sum = OpCompositeInsert(vec4, fresnel, diffuse_sum, 3);
+            }
+            if (lighting.enable_secondary_alpha) {
+                specular_sum = OpCompositeInsert(vec4, fresnel, specular_sum, 3);
+            }
+        }
+    }
     // Write the code to emulate each enabled light
-    for (u32 light_index = 0; light_index < lighting.src_num; ++light_index) {
+    for (u32 light_index = 0; !use_light_loop && light_index < lighting.src_num; ++light_index) {
         const auto& light_config = lighting.lights[light_index];
 
         const auto GetLightMember = [&](s32 member) -> Id {
             const Id member_type = member < 6 ? vec_ids.Get(3) : f32_id;
             const Id light_num{
                 ConstS32(static_cast<s32>(lighting.lights[light_index].num.Value()))};
-            return GetShaderDataMember(member_type, ConstS32(24), light_num, ConstS32(member));
+            return GetShaderDataMember(member_type, DataMember(24), light_num, ConstS32(member));
         };
 
         // Compute light vector (directional or positional)
@@ -628,7 +969,7 @@ void FragmentModule::WriteLighting() {
     }
 
     // Sum final lighting result
-    const Id lighting_global_ambient{GetShaderDataMember(vec_ids.Get(3), ConstS32(23))};
+    const Id lighting_global_ambient{GetShaderDataMember(vec_ids.Get(3), DataMember(23))};
     const Id lighting_global_ambient_rgba{
         PadVectorF32(lighting_global_ambient, vec_ids.Get(4), 0.f)};
     const Id zero_vec{ConstF32(0.f, 0.f, 0.f, 0.f)};
@@ -641,18 +982,8 @@ void FragmentModule::WriteLighting() {
 void FragmentModule::WriteTevStage(s32 index) {
     const TexturingRegs::TevStageConfig stage = config.texture.tev_stages[index];
 
-    // Detects if a TEV stage is configured to be skipped (to avoid generating unnecessary code)
-    const auto is_passthrough_tev_stage = [](const TevStageConfig& stage) {
-        return (stage.color_op == TevStageConfig::Operation::Replace &&
-                stage.alpha_op == TevStageConfig::Operation::Replace &&
-                stage.color_source1 == TevStageConfig::Source::Previous &&
-                stage.alpha_source1 == TevStageConfig::Source::Previous &&
-                stage.color_modifier1 == TevStageConfig::ColorModifier::SourceColor &&
-                stage.alpha_modifier1 == TevStageConfig::AlphaModifier::SourceAlpha &&
-                stage.GetColorMultiplier() == 1 && stage.GetAlphaMultiplier() == 1);
-    };
-
-    if (!is_passthrough_tev_stage(stage)) {
+    // Skips a stage that leaves the combiner output as it is (to avoid generating unnecessary code)
+    if (!IsPassthroughTevStage(stage)) {
         color_results_1 = AppendColorModifier(stage.color_modifier1, stage.color_source1, index);
         color_results_2 = AppendColorModifier(stage.color_modifier2, stage.color_source2, index);
         color_results_3 = AppendColorModifier(stage.color_modifier3, stage.color_source3, index);
@@ -694,6 +1025,20 @@ void FragmentModule::WriteTevStage(s32 index) {
     if (config.TevStageUpdatesCombinerBufferAlpha(index)) {
         next_combiner_buffer =
             OpVectorShuffle(vec_ids.Get(4), next_combiner_buffer, combiner_output, 0, 1, 2, 7);
+    }
+
+    if (use_uniform_combiner_buffer && index < 4) {
+        // FSConfig::MakeRuntimeStateKey() left combiner_buffer_input out of the key.
+        const auto updates = [&](u32 bit) {
+            const Id mask{ConstS32(static_cast<s32>(1u << bit))};
+            return OpINotEqual(bool_id, OpBitwiseAnd(i32_id, combiner_buffer_input, mask),
+                               ConstS32(0));
+        };
+        const Id rgb{updates(static_cast<u32>(index))};
+        const Id alpha{updates(static_cast<u32>(index) + 4)};
+        const Id select{OpCompositeConstruct(bvec_ids.Get(4), rgb, rgb, rgb, alpha)};
+        next_combiner_buffer =
+            OpSelect(vec_ids.Get(4), select, combiner_output, next_combiner_buffer);
     }
 }
 
@@ -738,7 +1083,7 @@ void FragmentModule::WriteAlphaTestCondition(FramebufferRegs::CompareFunc func) 
         const Id alpha_scaled{
             OpFMul(f32_id, OpCompositeExtract(f32_id, combiner_output, 3), ConstF32(255.f))};
         const Id alpha_int{OpConvertFToS(i32_id, alpha_scaled)};
-        const Id alphatest_ref{GetShaderDataMember(i32_id, ConstS32(1))};
+        const Id alphatest_ref{GetShaderDataMember(i32_id, DataMember(1))};
         const Id alpha_comp_ref{compare(alpha_int, alphatest_ref)};
         const Id kill_label{OpLabel()};
         const Id keep_label{OpLabel()};
@@ -772,7 +1117,7 @@ Id FragmentModule::SampleShadow() {
     }
     const Id abs_min_w{OpFMul(f32_id, OpFMin(f32_id, OpFAbs(f32_id, texcoord0_w), ConstF32(1.f)),
                               ConstF32(16777215.f))};
-    const Id shadow_texture_bias{GetShaderDataMember(i32_id, ConstS32(17))};
+    const Id shadow_texture_bias{GetShaderDataMember(i32_id, DataMember(17))};
     const Id z_i32{OpSMax(i32_id, ConstS32(0),
                           OpISub(i32_id, OpConvertFToS(i32_id, abs_min_w), shadow_texture_bias))};
     const Id z{OpBitcast(u32_id, z_i32)};
@@ -966,7 +1311,7 @@ void FragmentModule::DefineTexSampler(u32 texture_unit) {
 
         AddLabel(border_label);
         const Id border_color{
-            GetShaderDataMember(vec_ids.Get(4), ConstS32(28), ConstU32(texture_unit))};
+            GetShaderDataMember(vec_ids.Get(4), DataMember(28), ConstU32(texture_unit))};
         OpReturnValue(border_color);
 
         AddLabel(not_border_label);
@@ -987,7 +1332,7 @@ void FragmentModule::DefineTexSampler(u32 texture_unit) {
         const Id dx_dy_max{
             OpFMax(f32_id, OpCompositeExtract(f32_id, d, 0), OpCompositeExtract(f32_id, d, 1))};
         const Id lod{OpLog2(f32_id, dx_dy_max)};
-        const Id lod_bias{GetShaderDataMember(f32_id, ConstS32(27), ConstU32(texture_unit))};
+        const Id lod_bias{GetShaderDataMember(f32_id, DataMember(27), ConstU32(texture_unit))};
         const Id biased_lod{OpFAdd(f32_id, lod, lod_bias)};
         return OpImageSampleExplicitLod(vec_ids.Get(4), sampled_image, texcoord,
                                         spv::ImageOperandsMask::Lod, biased_lod);
@@ -1076,7 +1421,7 @@ Id FragmentModule::ProcTexSampler() {
     const Id duv{OpFMax(vec_ids.Get(2), uv_1, uv_2)};
 
     // unlike normal texture, the bias is inside the log2
-    const Id proctex_bias{GetShaderDataMember(f32_id, ConstS32(16))};
+    const Id proctex_bias{GetShaderDataMember(f32_id, DataMember(16))};
     const Id bias{
         OpFMul(f32_id, ConstF32(static_cast<f32>(config.proctex.lut_width)), proctex_bias)};
     const Id duv_xy{
@@ -1096,7 +1441,7 @@ Id FragmentModule::ProcTexSampler() {
 
     // Generate noise
     if (config.proctex.noise_enable) {
-        const Id proctex_noise_a{GetShaderDataMember(vec_ids.Get(2), ConstS32(21))};
+        const Id proctex_noise_a{GetShaderDataMember(vec_ids.Get(2), DataMember(21))};
         const Id noise_coef{ProcTexNoiseCoef(uv)};
         uv = OpFAdd(vec_ids.Get(2), uv,
                     OpVectorTimesScalar(vec_ids.Get(2), proctex_noise_a, noise_coef));
@@ -1112,7 +1457,7 @@ Id FragmentModule::ProcTexSampler() {
     v = AppendProcTexClamp(v, config.proctex.v_clamp);
 
     // Combine and map
-    const Id proctex_color_map_offset{GetShaderDataMember(i32_id, ConstS32(12))};
+    const Id proctex_color_map_offset{GetShaderDataMember(i32_id, DataMember(12))};
     const Id lut_coord{
         AppendProcTexCombineAndMap(config.proctex.color_combiner, u, v, proctex_color_map_offset)};
 
@@ -1140,7 +1485,7 @@ Id FragmentModule::ProcTexSampler() {
     }
 
     if (config.proctex.separate_alpha) {
-        const Id proctex_alpha_map_offset{GetShaderDataMember(i32_id, ConstS32(13))};
+        const Id proctex_alpha_map_offset{GetShaderDataMember(i32_id, DataMember(13))};
         const Id final_alpha{AppendProcTexCombineAndMap(config.proctex.alpha_combiner, u, v,
                                                         proctex_alpha_map_offset)};
         final_color = OpCompositeInsert(vec_ids.Get(4), final_alpha, final_color, 3);
@@ -1205,8 +1550,8 @@ Id FragmentModule::ProcTexNoiseCoef(Id x) {
         return OpFma(f32_id, OpConvertSToF(f32_id, v2), ConstF32(2.f / 15.f), ConstF32(-1.f));
     };
 
-    const Id proctex_noise_f{GetShaderDataMember(vec_ids.Get(2), ConstS32(20))};
-    const Id proctex_noise_p{GetShaderDataMember(vec_ids.Get(2), ConstS32(22))};
+    const Id proctex_noise_f{GetShaderDataMember(vec_ids.Get(2), DataMember(20))};
+    const Id proctex_noise_p{GetShaderDataMember(vec_ids.Get(2), DataMember(22))};
     const Id grid{OpFMul(vec_ids.Get(2),
                          OpVectorTimesScalar(vec_ids.Get(2), proctex_noise_f, ConstF32(9.f)),
                          OpFAbs(vec_ids.Get(2), OpFAdd(vec_ids.Get(2), x, proctex_noise_p)))};
@@ -1227,7 +1572,7 @@ Id FragmentModule::ProcTexNoiseCoef(Id x) {
     const Id g3{OpFMul(f32_id,
                        proctex_noise_rand2D(OpFAdd(vec_ids.Get(2), point, ConstF32(1.f, 1.f))),
                        frac_x_y_min_two)};
-    const Id proctex_noise_lut_offset{GetShaderDataMember(i32_id, ConstS32(11))};
+    const Id proctex_noise_lut_offset{GetShaderDataMember(i32_id, DataMember(11))};
     const Id x_noise{ProcTexLookupLUT(proctex_noise_lut_offset, frac_x)};
     const Id y_noise{ProcTexLookupLUT(proctex_noise_lut_offset, frac_y)};
     const Id x0{OpFMix(f32_id, g0, g1, x_noise)};
@@ -1250,7 +1595,7 @@ Id FragmentModule::SampleProcTexColor(Id lut_coord, Id level) {
         texture_buffer_lut_rgba = OpLoad(image_buffer_id, texture_buffer_lut_rgba_id);
     }
 
-    const Id proctex_lut_offset{GetShaderDataMember(i32_id, ConstS32(14))};
+    const Id proctex_lut_offset{GetShaderDataMember(i32_id, DataMember(14))};
 
     switch (config.proctex.lut_filter) {
     case ProcTexFilter::Linear:
@@ -1258,7 +1603,7 @@ Id FragmentModule::SampleProcTexColor(Id lut_coord, Id level) {
     case ProcTexFilter::LinearMipmapNearest: {
         const Id lut_index_i{OpIAdd(i32_id, OpConvertFToS(i32_id, lut_coord), lut_offset)};
         const Id lut_index_f{OpFract(f32_id, lut_coord)};
-        const Id proctex_diff_lut_offset{GetShaderDataMember(i32_id, ConstS32(15))};
+        const Id proctex_diff_lut_offset{GetShaderDataMember(i32_id, DataMember(15))};
         const Id p1{OpIAdd(i32_id, lut_index_i, proctex_lut_offset)};
         const Id p2{OpIAdd(i32_id, lut_index_i, proctex_diff_lut_offset)};
         const Id texel1{OpImageFetch(vec_ids.Get(4), texture_buffer_lut_rgba, p1)};
@@ -1287,7 +1632,7 @@ Id FragmentModule::LookupLightingLUT(Id lut_index, Id index, Id delta) {
 
     const Id lut_index_x{OpShiftRightArithmetic(i32_id, lut_index, ConstS32(2))};
     const Id lut_index_y{OpBitwiseAnd(i32_id, lut_index, ConstS32(3))};
-    const Id lut_offset{GetShaderDataMember(i32_id, ConstS32(18), lut_index_x, lut_index_y)};
+    const Id lut_offset{GetShaderDataMember(i32_id, DataMember(18), lut_index_x, lut_index_y)};
     const Id coord{OpIAdd(i32_id, lut_offset, index)};
     const Id entry{OpImageFetch(vec_ids.Get(4), texture_buffer_lut_lf, coord)};
     const Id entry_r{OpCompositeExtract(f32_id, entry, 0)};
@@ -1315,7 +1660,7 @@ Id FragmentModule::GetSource(TevStageConfig::Source source, s32 index) {
     case Source::PreviousBuffer:
         return combiner_buffer;
     case Source::Constant:
-        return GetShaderDataMember(vec_ids.Get(4), ConstS32(25), ConstS32(index));
+        return GetShaderDataMember(vec_ids.Get(4), DataMember(25), ConstS32(index));
     case Source::Previous:
         return combiner_output;
     default:
@@ -1520,38 +1865,65 @@ void FragmentModule::DefineEntryPoint() {
 
     boost::container::small_vector<Id, 11> interface_ids{
         primary_color_id, texcoord_id[0], texcoord_id[1], texcoord_id[2],   texcoord0_w_id,
-        normquat_id,      view_id,        color_id,       gl_frag_coord_id, gl_frag_depth_id,
+        normquat_id,      view_id,        color_id,       gl_frag_coord_id,
     };
+    const bool writes_depth = config.framebuffer.WritesDepth(profile);
+    if (writes_depth) {
+        interface_ids.push_back(gl_frag_depth_id);
+    }
     if (use_fragment_shader_barycentric) {
         interface_ids.push_back(gl_bary_coord_id);
     }
 
     AddEntryPoint(spv::ExecutionModel::Fragment, main_func, "main", interface_ids);
     AddExecutionMode(main_func, spv::ExecutionMode::OriginUpperLeft);
-    AddExecutionMode(main_func, spv::ExecutionMode::DepthReplacing);
+    if (writes_depth) {
+        AddExecutionMode(main_func, spv::ExecutionMode::DepthReplacing);
+    }
 }
 
 void FragmentModule::DefineUniformStructs() {
-    const Id light_src_struct_id{TypeStruct(vec_ids.Get(3), vec_ids.Get(3), vec_ids.Get(3),
-                                            vec_ids.Get(3), vec_ids.Get(3), vec_ids.Get(3), f32_id,
-                                            f32_id)};
+    const Id light_src_struct_id{
+        use_light_loop
+            ? TypeStruct(vec_ids.Get(3), vec_ids.Get(3), vec_ids.Get(3), vec_ids.Get(3),
+                         vec_ids.Get(3), vec_ids.Get(3), f32_id, f32_id, i32_id, i32_id, i32_id)
+            : TypeStruct(vec_ids.Get(3), vec_ids.Get(3), vec_ids.Get(3), vec_ids.Get(3),
+                         vec_ids.Get(3), vec_ids.Get(3), f32_id, f32_id)};
 
     const Id light_src_array_id{TypeArray(light_src_struct_id, ConstU32(NUM_LIGHTS))};
     const Id lighting_lut_array_id{TypeArray(ivec_ids.Get(4), ConstU32(NUM_LIGHTING_SAMPLERS / 4))};
     const Id const_color_array_id{TypeArray(vec_ids.Get(4), ConstU32(NUM_TEV_STAGES))};
     const Id border_color_array_id{TypeArray(vec_ids.Get(4), ConstU32(NUM_NON_PROC_TEX_UNITS))};
 
-    const Id shader_data_struct_id{
-        TypeStruct(i32_id, i32_id, f32_id, f32_id, f32_id, f32_id, i32_id, i32_id, i32_id, i32_id,
-                   i32_id, i32_id, i32_id, i32_id, i32_id, i32_id, f32_id, i32_id,
-                   lighting_lut_array_id, vec_ids.Get(3), vec_ids.Get(2), vec_ids.Get(2),
-                   vec_ids.Get(2), vec_ids.Get(3), light_src_array_id, const_color_array_id,
-                   vec_ids.Get(4), vec_ids.Get(3), border_color_array_id, vec_ids.Get(4))};
+    // The members up to shadow_texture_bias, then the ones in the padding before
+    // lighting_lut_offset that only keys in uniform form read (DataMember() skips them), then the
+    // rest.
+    boost::container::small_vector<Id, 32> shader_data_members{
+        i32_id, i32_id, f32_id, f32_id, f32_id, f32_id, i32_id, i32_id, i32_id,
+        i32_id, i32_id, i32_id, i32_id, i32_id, i32_id, i32_id, f32_id, i32_id};
+    boost::container::small_vector<u32, 32> shader_data_offsets{
+        0u, 4u, 8u, 12u, 16u, 20u, 24u, 28u, 32u, 36u, 40u, 44u, 48u, 52u, 56u, 60u, 64u, 68u};
+    if (use_uniform_fog) {
+        fog_flags_member = static_cast<u32>(shader_data_members.size());
+        shader_data_members.push_back(i32_id);
+        shader_data_offsets.push_back(72u);
+    }
+    if (use_uniform_combiner_buffer) {
+        combiner_buffer_input_member = static_cast<u32>(shader_data_members.size());
+        shader_data_members.push_back(i32_id);
+        shader_data_offsets.push_back(76u);
+    }
+    extra_data_members = static_cast<u32>(shader_data_members.size()) - 18;
+    shader_data_members.insert(
+        shader_data_members.end(),
+        {lighting_lut_array_id, vec_ids.Get(3), vec_ids.Get(2), vec_ids.Get(2), vec_ids.Get(2),
+         vec_ids.Get(3), light_src_array_id, const_color_array_id, vec_ids.Get(4), vec_ids.Get(3),
+         border_color_array_id, vec_ids.Get(4)});
+    shader_data_offsets.insert(shader_data_offsets.end(), {80u, 176u, 192u, 200u, 208u, 224u, 240u,
+                                                           1136u, 1232u, 1248u, 1264u, 1312u});
+    const Id shader_data_struct_id{TypeStruct(std::span<const Id>{shader_data_members})};
 
     constexpr std::array light_src_offsets{0u, 16u, 32u, 48u, 64u, 80u, 92u, 96u};
-    constexpr std::array shader_data_offsets{
-        0u,  4u,  8u,  12u, 16u,  20u,  24u,  28u,  32u,  36u,  40u,   44u,   48u,   52u,   56u,
-        60u, 64u, 68u, 80u, 176u, 192u, 200u, 208u, 224u, 240u, 1136u, 1232u, 1248u, 1264u, 1312u};
 
     Decorate(lighting_lut_array_id, spv::Decoration::ArrayStride, 16u);
     Decorate(light_src_array_id, spv::Decoration::ArrayStride, 112u);
@@ -1559,6 +1931,12 @@ void FragmentModule::DefineUniformStructs() {
     Decorate(border_color_array_id, spv::Decoration::ArrayStride, 16u);
     for (u32 i = 0; i < static_cast<u32>(light_src_offsets.size()); i++) {
         MemberDecorate(light_src_struct_id, i, spv::Decoration::Offset, light_src_offsets[i]);
+    }
+    if (use_light_loop) {
+        // Light loop: flags, spot LUT offset, dist LUT offset in the struct's padding (100-111).
+        MemberDecorate(light_src_struct_id, 8, spv::Decoration::Offset, 100u);
+        MemberDecorate(light_src_struct_id, 9, spv::Decoration::Offset, 104u);
+        MemberDecorate(light_src_struct_id, 10, spv::Decoration::Offset, 108u);
     }
     for (u32 i = 0; i < static_cast<u32>(shader_data_offsets.size()); i++) {
         MemberDecorate(shader_data_struct_id, i, spv::Decoration::Offset, shader_data_offsets[i]);
@@ -1613,9 +1991,11 @@ void FragmentModule::DefineInterface() {
 
     // Define built-ins
     gl_frag_coord_id = DefineVar(vec_ids.Get(4), spv::StorageClass::Input);
-    gl_frag_depth_id = DefineVar(f32_id, spv::StorageClass::Output);
     Decorate(gl_frag_coord_id, spv::Decoration::BuiltIn, spv::BuiltIn::FragCoord);
-    Decorate(gl_frag_depth_id, spv::Decoration::BuiltIn, spv::BuiltIn::FragDepth);
+    if (config.framebuffer.WritesDepth(profile)) {
+        gl_frag_depth_id = DefineVar(f32_id, spv::StorageClass::Output);
+        Decorate(gl_frag_depth_id, spv::Decoration::BuiltIn, spv::BuiltIn::FragDepth);
+    }
     if (use_fragment_shader_barycentric) {
         gl_bary_coord_id = DefineVar(vec_ids.Get(3), spv::StorageClass::Input);
         Decorate(gl_bary_coord_id, spv::Decoration::BuiltIn, spv::BuiltIn::BaryCoordKHR);

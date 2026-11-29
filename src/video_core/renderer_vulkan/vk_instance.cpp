@@ -403,12 +403,16 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceRobustness2FeaturesEXT,
         vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT,
         vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT,
-        vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR>();
+        vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR,
+        vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT,
+        vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT,
+        vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>();
     const vk::StructureChain properties_chain =
         physical_device
             .getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceDriverProperties,
                             vk::PhysicalDevicePortabilitySubsetPropertiesKHR,
-                            vk::PhysicalDeviceExternalMemoryHostPropertiesEXT>();
+                            vk::PhysicalDeviceExternalMemoryHostPropertiesEXT,
+                            vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT>();
     const vk::PhysicalDeviceDriverProperties driver =
         properties_chain.get<vk::PhysicalDeviceDriverProperties>();
 
@@ -421,7 +425,7 @@ bool Instance::CreateDevice() {
         return false;
     }
 
-    boost::container::static_vector<const char*, 16> enabled_extensions;
+    boost::container::static_vector<const char*, 24> enabled_extensions;
     const auto add_extension = [&](std::string_view extension, bool blacklist = false,
                                    std::string_view reason = "") -> bool {
         const auto result =
@@ -479,6 +483,29 @@ bool Instance::CreateDevice() {
     const bool has_fragment_shader_barycentric =
         add_extension(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME, is_moltenvk,
                       "the PerVertexKHR attribute is not supported by MoltenVK");
+    // PoC GPL toggles. AZAHAR_UBER_GPL=1 needs the ubershader; AZAHAR_SPEC_GPL=1 also works
+    // without it (sync or plain async compilation), for specialized pipelines only.
+    const auto env_is_1 = [](const char* name) {
+        const char* const value = std::getenv(name);
+        return value && std::string_view{value} == "1";
+    };
+    const bool use_ubershaders = Settings::values.use_ubershaders.GetValue();
+    const bool want_spec_gpl = env_is_1("AZAHAR_SPEC_GPL");
+    const bool want_poc_gpl = (use_ubershaders && env_is_1("AZAHAR_UBER_GPL")) || want_spec_gpl;
+    // Dynamic blend lets one ubershader pipeline cover every blend mode, and keeps blend state
+    // out of the GPL fragment libraries. It changes how every pipeline is built, so keep it off
+    // unless the ubershader or PoC GPL is on.
+    const bool has_extended_dynamic_state3 =
+        (use_ubershaders || want_poc_gpl) &&
+        add_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+    const bool has_graphics_pipeline_library =
+        want_poc_gpl && add_extension(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+        add_extension(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+    // PoC: AZAHAR_PIPELINE_STATS=1 logs the driver's per-stage statistics for every pipeline.
+    const char* const poc_stats_env = std::getenv("AZAHAR_PIPELINE_STATS");
+    const bool has_pipeline_executable_properties =
+        poc_stats_env && std::string_view{poc_stats_env} == "1" &&
+        add_extension(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
 
     const auto family_properties = physical_device.getQueueFamilyProperties();
     if (family_properties.empty()) {
@@ -540,6 +567,9 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT{},
         vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT{},
         vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR{},
+        vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT{},
+        vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT{},
+        vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR{},
     };
 
 #define PROP_GET(structName, prop, property) property = properties_chain.get<structName>().prop;
@@ -595,6 +625,56 @@ bool Instance::CreateDevice() {
                  extended_dynamic_state)
     } else {
         device_chain.unlink<vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT>();
+    }
+
+    const auto& eds3_features =
+        feature_chain.get<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>();
+    if (has_extended_dynamic_state3 && eds3_features.extendedDynamicState3ColorBlendEquation &&
+        eds3_features.extendedDynamicState3ColorWriteMask) {
+        extended_dynamic_state3 = true;
+        auto& eds3 = device_chain.get<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>();
+        eds3.extendedDynamicState3ColorBlendEquation = true;
+        eds3.extendedDynamicState3ColorWriteMask = true;
+        LOG_INFO(Render_Vulkan, "EDS3 dynamic blend enabled");
+    } else {
+        device_chain.unlink<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>();
+        LOG_INFO(Render_Vulkan, "EDS3 dynamic blend unavailable or disabled");
+    }
+
+    const auto& gpl_properties =
+        properties_chain.get<vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT>();
+    if (has_graphics_pipeline_library &&
+        feature_chain.get<vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>()
+            .graphicsPipelineLibrary &&
+        gpl_properties.graphicsPipelineLibraryFastLinking && extended_dynamic_state &&
+        extended_dynamic_state3) {
+        poc_uber_gpl = true;
+        poc_spec_gpl = want_spec_gpl;
+        device_chain.get<vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>()
+            .graphicsPipelineLibrary = true;
+        LOG_INFO(Render_Vulkan,
+                 "PoC GPL ubershader pipelines enabled (independent interpolation: {}, "
+                 "specialized pipelines too: {})",
+                 gpl_properties.graphicsPipelineLibraryIndependentInterpolationDecoration,
+                 poc_spec_gpl);
+    } else {
+        device_chain.unlink<vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>();
+        if (want_poc_gpl) {
+            LOG_WARNING(Render_Vulkan,
+                        "PoC GPL ubershader pipelines unavailable (extension {}, fast linking "
+                        "{}, EDS {}, EDS3 {})",
+                        has_graphics_pipeline_library,
+                        gpl_properties.graphicsPipelineLibraryFastLinking,
+                        extended_dynamic_state, extended_dynamic_state3);
+        }
+    }
+
+    if (has_pipeline_executable_properties) {
+        FEAT_SET(vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR,
+                 pipelineExecutableInfo, poc_pipeline_stats)
+        LOG_INFO(Render_Vulkan, "PoC pipeline statistics: {}", poc_pipeline_stats);
+    } else {
+        device_chain.unlink<vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>();
     }
 
     if (has_custom_border_color) {

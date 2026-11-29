@@ -43,6 +43,8 @@ foreach(KEY IN ITEMS
     "async_shader_compilation"
     "async_presentation"
     "use_hw_shader"
+    "use_ubershaders"
+    "ubershader_cpu_vertex"
     "use_disk_shader_cache"
     "shaders_accurate_mul"
     "use_vsync"
@@ -339,6 +341,7 @@ if (ENABLE_LIBRETRO)
         "enable_touch_pointer_timeout"
         "enable_motion"
         "motion_sensitivity"
+        "frontend_layout"
     )
         string(REPLACE "_" "_1" KEY_JNI_ESCAPED ${KEY})
         set(SETTING_KEY_LIST "${SETTING_KEY_LIST}\n\"${KEY}\",")
